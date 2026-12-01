@@ -1,0 +1,15 @@
+[package]
+name = "cmk-exporter"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Zero-dependency static Rust CGI Historical Excel (.xlsx) & RRD Exporter for Checkmk OMD"
+
+[[bin]]
+name = "cmk_excel_exporter"
+path = "src/main.rs"
+
+[dependencies]
+# Sengaja 100% Pure Rust Standard Library (zero external crates) agar kompilasi musl statis
+# berukuran <1 MB, waktu start CGI <1ms, dan jalan di seluruh distro Linux Checkmk tanpa libc mismatch.

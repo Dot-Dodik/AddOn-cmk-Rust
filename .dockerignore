@@ -1,0 +1,7 @@
+target
+data
+.git
+.env
+*.log
+*.tar.gz
+*.zip

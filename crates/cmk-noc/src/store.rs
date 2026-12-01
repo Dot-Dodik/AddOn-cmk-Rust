@@ -1,0 +1,218 @@
+use crate::types::{HostContactProfile, NocSettings, NotificationLogEntry};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use tokio::sync::Mutex;
+
+const MAX_LOGS: usize = 200;
+
+pub struct SettingsStore {
+    data_dir: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl SettingsStore {
+    pub fn new(data_dir: impl AsRef<Path>) -> Self {
+        Self {
+            data_dir: data_dir.as_ref().to_path_buf(),
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.data_dir.join("noc-settings.json")
+    }
+
+    pub async fn load_raw(&self) -> NocSettings {
+        let _guard = self.lock.lock().await;
+        self.load_unlocked().await
+    }
+
+    async fn load_unlocked(&self) -> NocSettings {
+        match tokio::fs::read_to_string(self.settings_path()).await {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Err(_) => NocSettings::default(),
+        }
+    }
+
+    async fn save_unlocked(&self, settings: &NocSettings) -> Result<(), String> {
+        tokio::fs::create_dir_all(&self.data_dir)
+            .await
+            .map_err(|e| format!("Gagal membuat direktori data: {e}"))?;
+        let final_path = self.settings_path();
+        let tmp_path = self.data_dir.join("noc-settings.json.tmp");
+        let serialized = serde_json::to_string_pretty(settings)
+            .map_err(|e| format!("Gagal serialisasi pengaturan: {e}"))?;
+        tokio::fs::write(&tmp_path, serialized)
+            .await
+            .map_err(|e| format!("Gagal menulis file sementara: {e}"))?;
+        tokio::fs::rename(&tmp_path, &final_path)
+            .await
+            .map_err(|e| format!("Gagal menyimpan pengaturan: {e}"))?;
+        Ok(())
+    }
+
+    /// Return public settings with secret credentials masked via boolean flags.
+    pub async fn load_public_json(&self) -> Value {
+        let s = self.load_raw().await;
+        to_public_json(&s)
+    }
+
+    pub async fn update_settings(&self, body: Value) -> Result<Value, String> {
+        let _guard = self.lock.lock().await;
+        let mut cur = self.load_unlocked().await;
+
+        if let Some(smtp) = body.get("smtp") {
+            if let Some(b) = smtp.get("enabled").and_then(|v| v.as_bool()) {
+                cur.smtp.enabled = b;
+            }
+            if let Some(v) = smtp.get("host").and_then(|v| v.as_str()) {
+                cur.smtp.host = v.trim().to_string();
+            }
+            if let Some(p) = smtp.get("port").and_then(|v| v.as_u64()) {
+                cur.smtp.port = (p as u16).max(1);
+            }
+            if let Some(v) = smtp.get("username").and_then(|v| v.as_str()) {
+                cur.smtp.username = v.trim().to_string();
+            }
+            if let Some(pw) = smtp.get("password").and_then(|v| v.as_str()) {
+                if !pw.is_empty() && pw != "••••••••" {
+                    cur.smtp.password = pw.to_string();
+                }
+            }
+            if let Some(v) = smtp.get("fromHeader").and_then(|v| v.as_str()) {
+                cur.smtp.from_header = v.trim().to_string();
+            }
+            if let Some(b) = smtp.get("starttls").and_then(|v| v.as_bool()) {
+                cur.smtp.starttls = b;
+            }
+            if let Some(v) = smtp.get("defaultTo").and_then(|v| v.as_str()) {
+                cur.smtp.default_to = v.trim().to_string();
+            }
+        }
+
+        if let Some(tg) = body.get("telegram") {
+            if let Some(b) = tg.get("enabled").and_then(|v| v.as_bool()) {
+                cur.telegram.enabled = b;
+            }
+            if let Some(tok) = tg.get("botToken").and_then(|v| v.as_str()) {
+                if !tok.is_empty() && tok != "••••••••" {
+                    cur.telegram.bot_token = tok.trim().to_string();
+                }
+            }
+            if let Some(v) = tg.get("defaultChatId").and_then(|v| v.as_str()) {
+                cur.telegram.default_chat_id = v.trim().to_string();
+            }
+            if let Some(v) = tg.get("defaultThreadId").and_then(|v| v.as_str()) {
+                cur.telegram.default_thread_id = v.trim().to_string();
+            }
+        }
+
+        if let Some(wa) = body.get("whatsapp") {
+            if let Some(b) = wa.get("enabled").and_then(|v| v.as_bool()) {
+                cur.whatsapp.enabled = b;
+            }
+            if let Some(v) = wa.get("webhookUrl").and_then(|v| v.as_str()) {
+                cur.whatsapp.webhook_url = v.trim().to_string();
+            }
+            if let Some(tok) = wa.get("bearerToken").and_then(|v| v.as_str()) {
+                if !tok.is_empty() && tok != "••••••••" {
+                    cur.whatsapp.bearer_token = tok.trim().to_string();
+                }
+            }
+            if let Some(v) = wa.get("defaultTarget").and_then(|v| v.as_str()) {
+                cur.whatsapp.default_target = v.trim().to_string();
+            }
+        }
+
+        if let Some(rules) = body.get("alertRules") {
+            if let Some(b) = rules.get("autoDispatchEnabled").and_then(|v| v.as_bool()) {
+                cur.alert_rules.auto_dispatch_enabled = b;
+            }
+            if let Some(n) = rules.get("pollIntervalSec").and_then(|v| v.as_u64()) {
+                cur.alert_rules.poll_interval_sec = n.max(10);
+            }
+            if let Some(n) = rules.get("cooldownMinutes").and_then(|v| v.as_u64()) {
+                cur.alert_rules.cooldown_minutes = n.max(1);
+            }
+            if let Some(n) = rules.get("escalateToSupervisorAfterMin").and_then(|v| v.as_u64()) {
+                cur.alert_rules.escalate_to_supervisor_after_min = n;
+            }
+            if let Some(b) = rules.get("notifyUpCritical").and_then(|v| v.as_bool()) {
+                cur.alert_rules.notify_up_critical = b;
+            }
+            if let Some(b) = rules.get("notifyUpWarning").and_then(|v| v.as_bool()) {
+                cur.alert_rules.notify_up_warning = b;
+            }
+            if let Some(b) = rules.get("notifyHostDown").and_then(|v| v.as_bool()) {
+                cur.alert_rules.notify_host_down = b;
+            }
+        }
+
+        self.save_unlocked(&cur).await?;
+        Ok(to_public_json(&cur))
+    }
+
+    pub async fn upsert_contact(&self, mut profile: HostContactProfile) -> Result<(), String> {
+        let _guard = self.lock.lock().await;
+        let mut cur = self.load_unlocked().await;
+        if let Some(prev) = cur.contacts.get(&profile.host_name) {
+            let is_blank = |c: &crate::types::ContactPerson| {
+                c.name.is_empty() && c.email.is_empty() && c.telegram_chat_id.is_empty() && c.whatsapp_number.is_empty()
+            };
+            if is_blank(&profile.pic) && is_blank(&profile.it_ops) && is_blank(&profile.supervisor) {
+                profile.pic = prev.pic.clone();
+                profile.it_ops = prev.it_ops.clone();
+                profile.supervisor = prev.supervisor.clone();
+            }
+        }
+        cur.contacts.insert(profile.host_name.clone(), profile);
+        self.save_unlocked(&cur).await
+    }
+
+    pub async fn delete_contact(&self, host_name: &str) -> Result<(), String> {
+        let _guard = self.lock.lock().await;
+        let mut cur = self.load_unlocked().await;
+        cur.contacts.remove(host_name);
+        self.save_unlocked(&cur).await
+    }
+
+    pub async fn append_log(&self, entry: NotificationLogEntry) {
+        let _guard = self.lock.lock().await;
+        let mut cur = self.load_unlocked().await;
+        cur.logs.insert(0, entry);
+        if cur.logs.len() > MAX_LOGS {
+            cur.logs.truncate(MAX_LOGS);
+        }
+        let _ = self.save_unlocked(&cur).await;
+    }
+}
+
+fn to_public_json(s: &NocSettings) -> Value {
+    json!({
+        "smtp": {
+            "enabled": s.smtp.enabled,
+            "host": s.smtp.host,
+            "port": s.smtp.port,
+            "username": s.smtp.username,
+            "hasPassword": !s.smtp.password.is_empty(),
+            "fromHeader": s.smtp.from_header,
+            "starttls": s.smtp.starttls,
+            "defaultTo": s.smtp.default_to,
+        },
+        "telegram": {
+            "enabled": s.telegram.enabled,
+            "hasBotToken": !s.telegram.bot_token.is_empty(),
+            "defaultChatId": s.telegram.default_chat_id,
+            "defaultThreadId": s.telegram.default_thread_id,
+        },
+        "whatsapp": {
+            "enabled": s.whatsapp.enabled,
+            "webhookUrl": s.whatsapp.webhook_url,
+            "hasBearerToken": !s.whatsapp.bearer_token.is_empty(),
+            "defaultTarget": s.whatsapp.default_target,
+        },
+        "alertRules": s.alert_rules,
+        "contacts": s.contacts,
+        "logs": s.logs,
+    })
+}

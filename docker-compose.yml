@@ -1,0 +1,21 @@
+services:
+  checkmk-noc-rust:
+    container_name: checkmk-noc-rust
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${NOC_PORT:-3010}:3010"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=3010
+      - NOC_DATA_DIR=/app/data
+      - CMK_MODE=${CMK_MODE:-auto}
+      - CMK_BASE_URL=${CMK_BASE_URL:-}
+      - CMK_SITE=${CMK_SITE:-cmk}
+      - CMK_USERNAME=${CMK_USERNAME:-automation}
+      - CMK_SECRET=${CMK_SECRET:-}
+      - CMK_INSECURE_TLS=${CMK_INSECURE_TLS:-true}
+      - CSP_FRAME_ANCESTORS=${CSP_FRAME_ANCESTORS:-*}
+      - RUST_LOG=${RUST_LOG:-cmk_noc=info}
+    volumes:
+      - ./data:/app/data

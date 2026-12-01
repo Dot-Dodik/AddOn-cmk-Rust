@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cmk-noc",
+    "crates/cmk-exporter",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+authors = ["Dot-Dodik <dot-dodik@users.noreply.github.com>"]
+license = "MIT"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

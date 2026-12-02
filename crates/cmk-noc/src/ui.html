@@ -645,6 +645,7 @@
       const warnUp = SNAP.hosts.filter(h => h.state === 'UP' && h.servicesCrit === 0 && h.servicesWarn > 0).length;
       const infraDown = s.infraDown || 0;
       const infraCritUp = s.infraCritUp || 0;
+      const downHwCritHosts = s.downHwCritHosts || 0;
 
       if (infraDown > 0 || infraCritUp > 0) {
         banner.className = 'global-banner crit';
@@ -652,10 +653,10 @@
         gBadge.textContent = infraDown > 0
           ? ('KRITIS — JARINGAN DOWN (' + infraDown + ')')
           : 'KRITIS — GANGGUAN JARINGAN';
-      } else if (critUp > 0 || warnUp > 0 || s.degradedDisksCount > 0 || s.healthScore < 92) {
+      } else if (critUp > 0 || downHwCritHosts > 0 || warnUp > 0 || s.degradedDisksCount > 0 || s.healthScore < 92) {
         banner.className = 'global-banner warn';
         gBadge.className = 'badge badge-warn';
-        gBadge.textContent = critUp > 0 ? 'PERLU PEMANTAUAN SERVICE (CLIENT)' : 'PERLU PERHATIAN';
+        gBadge.textContent = (critUp > 0 || downHwCritHosts > 0) ? 'PERLU PEMANTAUAN SERVICE (CLIENT)' : 'PERLU PERHATIAN';
       } else {
         banner.className = 'global-banner';
         gBadge.className = 'badge badge-ok';
@@ -667,17 +668,20 @@
            (s.degradedDisksCount > 0 ? ' (' + s.degradedDisksCount + ' drive <=80%).' : '.'))
         : '';
 
+      const downNote = downHwCritHosts > 0
+        ? (' (' + downHwCritHosts + ' Critical pada Health_Battery/Storage_Health).')
+        : ' (tidak dihitung kritis).';
+
       if ((s.infraTotal || 0) > 0) {
         document.getElementById('globalNarrative').textContent =
           'Jaringan/Infra 24x7: ' + s.infraUp + '/' + s.infraTotal + ' Online' +
           (infraDown > 0 ? ' (' + infraDown + ' DOWN KRITIS!)' : ' (Aman)') +
           ' • Client (PC/Laptop/PDA): ' + s.endpointUp + ' Online (' + normalUp + ' Normal, ' + warnUp + ' Warning, ' + critUp + ' Critical), ' +
-          s.endpointDown + ' Mati/Offline (non-kritis).' + diskNote;
+          s.endpointDown + ' Mati/Offline' + downNote + diskNote;
       } else {
         document.getElementById('globalNarrative').textContent =
           'Client Aktif (PC/Laptop/PDA): ' + s.hostsUp + ' Online (' + normalUp + ' Normal, ' + warnUp + ' Warning, ' + critUp + ' Critical), ' +
-          'sementara ' + s.hostsDown + ' perangkat sedang Mati/Offline (tidak dihitung kritis). ' +
-          'Status Kritis Global otomatis aktif saat perangkat Jaringan (MikroTik/Router/AP/Switch) ditambahkan.' + diskNote;
+          'sementara ' + s.hostsDown + ' perangkat sedang Mati/Offline' + downNote + diskNote;
       }
 
       document.getElementById('chipNormal').textContent = normalUp + ' / ' + s.hostsUp + ' UP';
@@ -719,13 +723,17 @@
         }
         if (FILTER === 'up') return h.state === 'UP';
         if (FILTER === 'down') return h.state !== 'UP';
-        if (FILTER === 'crit') return h.state === 'UP' && h.servicesCrit > 0;
+        if (FILTER === 'crit') return (h.state === 'UP' && h.servicesCrit > 0) || (h.state !== 'UP' && (h.downHwCrit || 0) > 0);
         if (FILTER === 'warn') return h.state === 'UP' && h.servicesCrit === 0 && h.servicesWarn > 0;
         return true;
       });
 
       const downInfra = filtered.filter(h => h.state !== 'UP' && h.deviceCategory === 'INFRA').sort((a, b) => a.name.localeCompare(b.name));
-      const downClient = filtered.filter(h => h.state !== 'UP' && h.deviceCategory !== 'INFRA').sort((a, b) => a.name.localeCompare(b.name));
+      const downClient = filtered.filter(h => h.state !== 'UP' && h.deviceCategory !== 'INFRA').sort((a, b) => {
+        return ((b.downHwCrit || 0) - (a.downHwCrit || 0))
+          || ((b.downHwWarn || 0) - (a.downHwWarn || 0))
+          || a.name.localeCompare(b.name);
+      });
       const upHosts = filtered.filter(h => h.state === 'UP').sort((a, b) => {
         const infraBoost = x => (x.deviceCategory === 'INFRA' && (x.servicesCrit > 0 || x.servicesWarn > 0) ? -1 : 0);
         const tier = x => (x.servicesCrit > 0 ? 0 : (x.servicesWarn > 0 ? 1 : 2));
@@ -775,9 +783,11 @@
 
     function renderHostCard(h) {
       const isInfra = h.deviceCategory === 'INFRA';
+      const effCrit = (h.state === 'UP' || isInfra) ? h.servicesCrit : (h.downHwCrit || 0);
+      const effWarn = (h.state === 'UP' || isInfra) ? h.servicesWarn : (h.downHwWarn || 0);
       const cardCls = h.state !== 'UP'
-        ? (isInfra ? 'st-down' : 'st-offline')
-        : (h.servicesCrit > 0 ? 'st-crit' : (h.servicesWarn > 0 ? 'st-warn' : ''));
+        ? (isInfra ? 'st-down' : (effCrit > 0 ? 'st-crit' : 'st-offline'))
+        : (effCrit > 0 ? 'st-crit' : (effWarn > 0 ? 'st-warn' : ''));
       const catPill = isInfra
         ? '<span class="pill badge-info mono" title="Perangkat Jaringan / Infrastruktur 24x7">NET</span>'
         : '';
@@ -824,8 +834,8 @@
           <span class="hc-folder mono" title="${esc(h.folder)}">${esc(h.folder)}</span>
           <div class="svc-pills mono">
             <span class="pill badge-ok">${h.servicesOk} OK</span>
-            ${h.servicesWarn > 0 ? `<span class="pill badge-warn">${h.servicesWarn} W</span>` : ''}
-            ${h.servicesCrit > 0 ? `<span class="pill badge-crit">${h.servicesCrit} C</span>` : ''}
+            ${effWarn > 0 ? `<span class="pill badge-warn">${effWarn} W</span>` : ''}
+            ${effCrit > 0 ? `<span class="pill badge-crit">${effCrit} C</span>` : ''}
           </div>
         </div>
       </article>`;

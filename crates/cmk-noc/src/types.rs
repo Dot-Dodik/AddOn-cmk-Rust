@@ -62,6 +62,12 @@ pub struct CmkHost {
     pub latency_ms: Option<f64>,
     /// "INFRA" (Router/MikroTik/Ruijie/AP/Switch/Server 24x7) or "ENDPOINT" (PC/Laptop/PDA)
     pub device_category: String,
+    /// Count of CRITICAL services on DOWN endpoint restricted strictly to Health_Battery & Storage_Health
+    #[serde(default)]
+    pub down_hw_crit: u32,
+    /// Count of WARNING services on DOWN endpoint restricted strictly to Health_Battery & Storage_Health
+    #[serde(default)]
+    pub down_hw_warn: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +133,8 @@ pub struct FleetSummary {
     pub endpoint_total: u32,
     pub endpoint_up: u32,
     pub endpoint_down: u32,
+    pub down_hw_crit_hosts: u32,
+    pub down_hw_crit_services: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

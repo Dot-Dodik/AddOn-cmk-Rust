@@ -161,6 +161,16 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// Returns true ONLY for persistent hardware health checks (`Health_Battery` and `Storage_Health` / `Health_Storage`)
+/// that must still be evaluated in Global Health even when a client device (PC/Laptop/PDA) is DOWN.
+pub fn is_down_eligible_health_service(description: &str) -> bool {
+    let d = description.trim().to_ascii_lowercase();
+    d.contains("health_battery")
+        || d.contains("battery_health")
+        || d.contains("storage_health")
+        || d.contains("health_storage")
+}
+
 /// Extract `X ms` from plugin output such as `Avg RTT : 0.5 ms` or `rta 1.24ms`.
 fn extract_ms_from_output(output: &str) -> Option<f64> {
     let lower = output.to_ascii_lowercase();
@@ -421,6 +431,8 @@ pub fn enrich_hosts_with_telemetry(
             .and_then(|m| m.get(&host.name))
             .map(|s| s.as_str());
         host.device_category = classify_device_category(host, host_svcs, custom_dt);
+        host.down_hw_crit = 0;
+        host.down_hw_warn = 0;
 
         if host_svcs.is_empty() {
             continue;
@@ -430,6 +442,15 @@ pub fn enrich_hosts_with_telemetry(
         let mut best_ping_rtt: Option<(u8, f64)> = None;
 
         for svc in host_svcs {
+            if host.state != crate::types::HostState::UP
+                && is_down_eligible_health_service(&svc.description)
+            {
+                match svc.state {
+                    ServiceState::CRIT => host.down_hw_crit += 1,
+                    ServiceState::WARN => host.down_hw_warn += 1,
+                    _ => {}
+                }
+            }
             let desc_l = svc.description.to_ascii_lowercase();
 
             // 1. CPU Utilization / Info_CPU / SNMP CPU
@@ -620,6 +641,8 @@ mod tests {
                 disk_type_label: None,
                 latency_ms: Some(0.0),
                 device_category: "ENDPOINT".into(),
+                down_hw_crit: 0,
+                down_hw_warn: 0,
             },
             CmkHost {
                 name: "RTR-MIKROTIK-PUSAT".into(),
@@ -642,6 +665,8 @@ mod tests {
                 disk_type_label: None,
                 latency_ms: None,
                 device_category: "ENDPOINT".into(),
+                down_hw_crit: 0,
+                down_hw_warn: 0,
             },
         ];
 

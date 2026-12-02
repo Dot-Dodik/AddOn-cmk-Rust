@@ -1,11 +1,11 @@
-use crate::perfdata::{enrich_hosts_with_telemetry, parse_perf_data};
+use crate::perfdata::{enrich_hosts_with_telemetry, is_down_eligible_health_service, parse_perf_data};
 use crate::types::{
     AlertItem, CmkHost, CmkService, ConnectionInfo, DashboardSnapshot, FleetSummary, HostState,
     ServiceState,
 };
 use chrono::Utc;
 use dashmap::DashSet;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 static MOCK_ACKS: OnceLock<DashSet<String>> = OnceLock::new();
@@ -116,9 +116,10 @@ pub fn build_alerts_and_summary(hosts: &[CmkHost], services: &[CmkService]) -> (
     }
 
     summary.services_total = services.len() as u32;
-    let mut active_svcs_total = 0u32;
-    let mut active_svcs_ok = 0u32;
-    let mut active_svcs_warn = 0u32;
+    let mut gh_svcs_total = 0u32;
+    let mut gh_svcs_ok = 0u32;
+    let mut gh_svcs_warn = 0u32;
+    let mut down_crit_host_set: HashSet<&str> = HashSet::new();
 
     for s in services {
         match s.state {
@@ -132,44 +133,64 @@ pub fn build_alerts_and_summary(hosts: &[CmkHost], services: &[CmkService]) -> (
         let parent_cat = parent
             .map(|h| h.device_category.clone())
             .unwrap_or_else(|| "ENDPOINT".to_string());
+        let is_down_hw_service = !parent_is_up && is_down_eligible_health_service(&s.description);
 
-        if parent_is_up {
-            active_svcs_total += 1;
+        // Global Health Service Pool:
+        // 1. All services on UP hosts
+        // 2. Strictly ONLY `Health_Battery` and `Storage_Health` (`Health_Storage`) on DOWN hosts!
+        if parent_is_up || is_down_hw_service {
+            gh_svcs_total += 1;
             match s.state {
-                ServiceState::OK => active_svcs_ok += 1,
-                ServiceState::WARN => active_svcs_warn += 1,
+                ServiceState::OK => gh_svcs_ok += 1,
+                ServiceState::WARN => gh_svcs_warn += 1,
                 _ => {}
             }
         }
 
-        if s.state == ServiceState::CRIT || s.state == ServiceState::WARN {
-            if parent_is_up {
-                if !s.acknowledged && !s.in_downtime {
-                    summary.unhandled_problems += 1;
-                }
-                alerts.push(AlertItem {
-                    id: s.id.clone(),
-                    kind: "SERVICE".to_string(),
-                    severity: if s.state == ServiceState::CRIT {
-                        "CRITICAL".to_string()
-                    } else {
-                        "WARNING".to_string()
-                    },
-                    host_name: s.host_name.clone(),
-                    host_address: parent.map(|p| p.address.clone()).unwrap_or_default(),
-                    folder: parent.map(|p| p.folder.clone()).unwrap_or_else(|| "/".to_string()),
-                    service_description: Some(s.description.clone()),
-                    output: s.output.clone(),
-                    duration_seconds: s.state_age_seconds,
-                    acknowledged: s.acknowledged,
-                    in_downtime: s.in_downtime,
-                    device_category: parent_cat,
-                });
+        // Alert & Critical Evaluation:
+        // - On UP hosts: CRITICAL & WARNING services are active alerts.
+        // - On DOWN hosts: ONLY CRITICAL on `Health_Battery` or `Storage_Health` is read as Critical!
+        let emit_service_alert = if parent_is_up {
+            s.state == ServiceState::CRIT || s.state == ServiceState::WARN
+        } else {
+            is_down_hw_service && s.state == ServiceState::CRIT
+        };
+
+        if emit_service_alert {
+            if !parent_is_up {
+                summary.down_hw_crit_services += 1;
+                down_crit_host_set.insert(s.host_name.as_str());
             }
+            if !s.acknowledged && !s.in_downtime {
+                summary.unhandled_problems += 1;
+            }
+            alerts.push(AlertItem {
+                id: s.id.clone(),
+                kind: "SERVICE".to_string(),
+                severity: if s.state == ServiceState::CRIT {
+                    "CRITICAL".to_string()
+                } else {
+                    "WARNING".to_string()
+                },
+                host_name: s.host_name.clone(),
+                host_address: parent.map(|p| p.address.clone()).unwrap_or_default(),
+                folder: parent.map(|p| p.folder.clone()).unwrap_or_else(|| "/".to_string()),
+                service_description: Some(s.description.clone()),
+                output: if parent_is_up {
+                    s.output.clone()
+                } else {
+                    format!("[Device Down] {}", s.output)
+                },
+                duration_seconds: s.state_age_seconds,
+                acknowledged: s.acknowledged,
+                in_downtime: s.in_downtime,
+                device_category: parent_cat,
+            });
         }
     }
+    summary.down_hw_crit_hosts = down_crit_host_set.len() as u32;
 
-    // Sort alerts: unhandled first, then INFRA DOWN > INFRA CRIT > ENDPOINT CRIT > WARNING > ENDPOINT OFFLINE
+    // Sort alerts: unhandled first, then INFRA DOWN > INFRA CRIT > ENDPOINT CRIT (incl. Down Battery/Storage) > WARNING > ENDPOINT OFFLINE
     alerts.sort_by(|a, b| {
         let rank = |item: &AlertItem| match (item.device_category.as_str(), item.severity.as_str()) {
             ("INFRA", "DOWN") => 0,
@@ -186,20 +207,20 @@ pub fn build_alerts_and_summary(hosts: &[CmkHost], services: &[CmkService]) -> (
     });
 
     // Global Health Score:
-    // - Powered-off ENDPOINT devices (PC, Laptop, PDA) NEVER penalize Global Health.
-    // - When 24x7 INFRA devices exist (MikroTik, Ruijie, UniFi, Switch, Router), blend 65% Infra Availability + 35% Active Services.
-    // - When no INFRA devices are registered yet, base 100% on Active (UP) devices' Service Health.
+    // - Powered-off ENDPOINT devices (PC, Laptop, PDA) do NOT penalize Global Health EXCEPT via `Health_Battery` & `Storage_Health`.
+    // - When 24x7 INFRA devices exist (MikroTik, Ruijie, UniFi, Switch, Router), blend 65% Infra Availability + 35% Eligible Services.
+    // - When no INFRA devices are registered yet, base 100% on Eligible Services (UP services + Down Health_Battery/Storage_Health).
     if summary.hosts_total > 0 {
-        let active_svc_ratio = if active_svcs_total > 0 {
-            (active_svcs_ok as f64 + active_svcs_warn as f64 * 0.5) / active_svcs_total as f64
+        let eligible_svc_ratio = if gh_svcs_total > 0 {
+            (gh_svcs_ok as f64 + gh_svcs_warn as f64 * 0.5) / gh_svcs_total as f64
         } else {
             1.0
         };
         let raw_score = if summary.infra_total > 0 {
             let infra_ratio = summary.infra_up as f64 / summary.infra_total as f64;
-            infra_ratio * 0.65 + active_svc_ratio * 0.35
+            infra_ratio * 0.65 + eligible_svc_ratio * 0.35
         } else {
-            active_svc_ratio
+            eligible_svc_ratio
         };
         summary.health_score = ((raw_score * 1000.0).round() / 10.0).clamp(0.0, 100.0);
     } else {
@@ -251,6 +272,8 @@ pub fn generate_mock_snapshot(
             disk_type_label: Some("NVMe".into()),
             latency_ms: Some(0.4),
             device_category: "INFRA".into(),
+            down_hw_crit: 0,
+            down_hw_warn: 0,
         },
         CmkHost {
             name: "srv-db-primary-01".into(),
@@ -273,6 +296,8 @@ pub fn generate_mock_snapshot(
             disk_type_label: Some("NVMe".into()),
             latency_ms: Some(0.6),
             device_category: "INFRA".into(),
+            down_hw_crit: 0,
+            down_hw_warn: 0,
         },
         CmkHost {
             name: "pc-cabang-kediri-01".into(),
@@ -295,6 +320,8 @@ pub fn generate_mock_snapshot(
             disk_type_label: Some("SSD".into()),
             latency_ms: Some(3.2),
             device_category: "ENDPOINT".into(),
+            down_hw_crit: 0,
+            down_hw_warn: 0,
         },
         CmkHost {
             name: "pc-gudang-madiun-02".into(),
@@ -317,6 +344,8 @@ pub fn generate_mock_snapshot(
             disk_type_label: Some("HDD".into()),
             latency_ms: Some(4.8),
             device_category: "ENDPOINT".into(),
+            down_hw_crit: 0,
+            down_hw_warn: 0,
         },
         CmkHost {
             name: "rtr-cabang-blitar-01".into(),
@@ -339,6 +368,8 @@ pub fn generate_mock_snapshot(
             disk_type_label: None,
             latency_ms: None,
             device_category: "INFRA".into(),
+            down_hw_crit: 0,
+            down_hw_warn: 0,
         },
     ];
 
@@ -452,6 +483,8 @@ mod tests {
                 disk_type_label: Some("NVMe".into()),
                 latency_ms: Some(0.5),
                 device_category: "ENDPOINT".into(),
+                down_hw_crit: 0,
+                down_hw_warn: 0,
             },
             CmkHost {
                 name: "PDA-SALES-08".into(),
@@ -474,9 +507,11 @@ mod tests {
                 disk_type_label: None,
                 latency_ms: None,
                 device_category: "ENDPOINT".into(),
+                down_hw_crit: 0,
+                down_hw_warn: 0,
             },
         ];
-        let svcs = vec![
+        let mut svcs = vec![
             CmkService {
                 id: "s1".into(),
                 host_name: "WORKSTATION-CSR-01".into(),
@@ -510,8 +545,45 @@ mod tests {
         let (_, sum_no_infra) = build_alerts_and_summary(&hosts, &svcs);
         assert_eq!(sum_no_infra.infra_down, 0);
         assert_eq!(sum_no_infra.endpoint_down, 1);
+        assert_eq!(sum_no_infra.down_hw_crit_services, 0);
         assert_eq!(sum_no_infra.unhandled_problems, 0);
         assert_eq!(sum_no_infra.health_score, 100.0);
+
+        // When a DOWN laptop/PDA has CRITICAL on Health_Battery or Storage_Health, ONLY those 2 enter Global Health!
+        svcs.push(CmkService {
+            id: "s3".into(),
+            host_name: "PDA-SALES-08".into(),
+            description: "Health_Battery".into(),
+            state: ServiceState::CRIT,
+            acknowledged: false,
+            in_downtime: false,
+            output: "Battery health 38% (Replace soon)".into(),
+            perf_data: String::new(),
+            metrics: Vec::new(),
+            last_check: String::new(),
+            state_age_seconds: 3600,
+            check_command: "local".into(),
+        });
+        svcs.push(CmkService {
+            id: "s4".into(),
+            host_name: "PDA-SALES-08".into(),
+            description: "Storage_Health".into(),
+            state: ServiceState::OK,
+            acknowledged: false,
+            in_downtime: false,
+            output: "Storage healthy 99%".into(),
+            perf_data: String::new(),
+            metrics: Vec::new(),
+            last_check: String::new(),
+            state_age_seconds: 3600,
+            check_command: "local".into(),
+        });
+        let (_, sum_down_hw) = build_alerts_and_summary(&hosts, &svcs);
+        assert_eq!(sum_down_hw.down_hw_crit_services, 1);
+        assert_eq!(sum_down_hw.down_hw_crit_hosts, 1);
+        assert_eq!(sum_down_hw.unhandled_problems, 1);
+        // 2 OK (Info_CPU on UP + Storage_Health on DOWN) out of 3 eligible services = 66.7% (Check_MK CRIT on DOWN is ignored!)
+        assert!((sum_down_hw.health_score - 66.7).abs() < 0.2);
 
         // Now add a downed MikroTik router (INFRA)
         let mut hosts_with_infra = hosts.clone();
@@ -536,11 +608,13 @@ mod tests {
             disk_type_label: None,
             latency_ms: None,
             device_category: "INFRA".into(),
+            down_hw_crit: 0,
+            down_hw_warn: 0,
         });
 
         let (alerts_infra, sum_infra) = build_alerts_and_summary(&hosts_with_infra, &svcs);
         assert_eq!(sum_infra.infra_down, 1);
-        assert_eq!(sum_infra.unhandled_problems, 1);
+        assert_eq!(sum_infra.unhandled_problems, 2); // 1 INFRA DOWN + 1 Down Health_Battery CRIT
         assert!(sum_infra.health_score < 40.0);
         assert_eq!(alerts_infra[0].host_name, "MIKROTIK-CORE-01");
     }

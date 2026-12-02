@@ -548,6 +548,8 @@ async fn fetch_via_rest_api(
                 disk_type_label: None,
                 latency_ms: None,
                 device_category: "ENDPOINT".to_string(),
+                down_hw_crit: 0,
+                down_hw_warn: 0,
             });
         }
     }
@@ -726,6 +728,8 @@ async fn fetch_via_cgi_bridge(
                 disk_type_label: None,
                 latency_ms: host_rta,
                 device_category: "ENDPOINT".to_string(),
+                down_hw_crit: 0,
+                down_hw_warn: 0,
             });
         }
     }

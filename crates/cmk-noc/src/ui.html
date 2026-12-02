@@ -983,14 +983,25 @@
     }
 
     async function saveConnection() {
-      const r = await fetch('/api/checkmk/config', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(readConnForm())
-      });
-      const d = await r.json();
-      if (d.ok) {
-        closeModal('connModal');
-        fetchOverview(true);
+      const fb = document.getElementById('connFeedback');
+      fb.style.color = 'var(--text-sub)';
+      fb.textContent = 'Menyimpan konfigurasi koneksi...';
+      try {
+        const r = await fetch('/api/checkmk/config', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(readConnForm())
+        });
+        const d = await r.json();
+        if (d.ok) {
+          closeModal('connModal');
+          await fetchOverview(true);
+        } else {
+          fb.style.color = 'var(--crit)';
+          fb.textContent = 'Gagal menyimpan: ' + (d.error || ('HTTP ' + r.status));
+        }
+      } catch (e) {
+        fb.style.color = 'var(--crit)';
+        fb.textContent = 'Gagal menghubungi server NOC: ' + e.message;
       }
     }
 

@@ -42,17 +42,18 @@ COPY --from=builder /build/target/release/cmk-noc /usr/local/bin/cmk-noc
 COPY --from=builder /build/target/x86_64-unknown-linux-musl/release/cmk_excel_exporter /opt/cmk-addon/cmk_excel_exporter
 COPY checkmk-addon/cmk_addon_menu.py /opt/cmk-addon/cmk_addon_menu.py
 COPY checkmk-addon/install_cmk_rust.sh /opt/cmk-addon/install_cmk_rust.sh
-RUN chmod 755 /usr/local/bin/cmk-noc /opt/cmk-addon/cmk_excel_exporter /opt/cmk-addon/install_cmk_rust.sh
+RUN chmod 755 /usr/local/bin/cmk-noc /opt/cmk-addon/cmk_excel_exporter /opt/cmk-addon/install_cmk_rust.sh \
+    && printf '#!/bin/sh\nset -e\nmkdir -p "${NOC_DATA_DIR:-/app/data}"\nchown -R cmknoc:cmknoc "${NOC_DATA_DIR:-/app/data}"\nexec chroot --userspec=10001:10001 / /usr/local/bin/cmk-noc\n' > /usr/local/bin/docker-entrypoint.sh \
+    && chmod 755 /usr/local/bin/docker-entrypoint.sh
 
 ENV HOST=0.0.0.0
 ENV PORT=3010
 ENV NOC_DATA_DIR=/app/data
 ENV RUST_LOG=cmk_noc=info
 
-USER cmknoc
 EXPOSE 3010
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["curl", "-fsS", "http://127.0.0.1:3010/api/healthz"]
 
-CMD ["/usr/local/bin/cmk-noc"]
+CMD ["/usr/local/bin/docker-entrypoint.sh"]

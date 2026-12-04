@@ -9,7 +9,8 @@ mod types;
 use crate::alert_worker::spawn_alert_worker;
 use crate::cmk_client::{normalize_base_url, CmkClientManager};
 use crate::notifier::{
-    dispatch_incident, send_smtp_email, send_telegram_message, send_whatsapp_webhook, IncidentPayload,
+    dispatch_incident, dispatch_scheduled_digest, send_smtp_email, send_telegram_message,
+    send_whatsapp_webhook, IncidentPayload,
 };
 use crate::store::SettingsStore;
 use crate::types::{HostContactProfile, RuntimeConnectionConfig};
@@ -623,52 +624,41 @@ async fn handle_send_host_notification(
 
     let snap = state.cmk.get_snapshot(false).await;
     let host = snap.hosts.iter().find(|h| h.name == host_name);
-    let host_svcs: Vec<_> = snap
-        .services
+    let host_alerts: Vec<crate::types::AlertItem> = snap
+        .alerts
         .iter()
-        .filter(|s| s.host_name == host_name && s.state != crate::types::ServiceState::OK)
+        .filter(|a| a.host_name == host_name && (a.kind == "SERVICE" || a.device_category == "INFRA"))
+        .cloned()
         .collect();
 
-    let severity = if host.map(|h| h.state != crate::types::HostState::UP).unwrap_or(false) {
-        "DOWN".to_string()
-    } else if host_svcs.iter().any(|s| s.state == crate::types::ServiceState::CRIT) {
-        "CRITICAL".to_string()
-    } else if !host_svcs.is_empty() {
-        "WARNING".to_string()
-    } else {
-        "INFO".to_string()
-    };
-
-    let mut summary_lines = Vec::new();
-    if !custom_note.is_empty() {
-        summary_lines.push(format!("Catatan Operator: {custom_note}"));
-    }
-    if host_svcs.is_empty() {
-        summary_lines.push("Status perangkat saat ini terpantau normal / uji kirim manual.".to_string());
-    } else {
-        for s in host_svcs.iter().take(10) {
-            summary_lines.push(format!("- [{:?}] {}: {}", s.state, s.description, s.output));
+    let results = if !host_alerts.is_empty() {
+        let mut all_res = dispatch_scheduled_digest(&state.store, &settings, "PIC", "MANUAL", &host_alerts).await;
+        if all_res.is_empty() {
+            all_res = dispatch_scheduled_digest(&state.store, &settings, "NOC", "MANUAL", &host_alerts).await;
         }
-    }
-
-    let inc = IncidentPayload {
-        host_name: host_name.to_string(),
-        host_address: host.map(|h| h.address.clone()).unwrap_or_else(|| "-".to_string()),
-        folder: host.map(|h| h.folder.clone()).unwrap_or_else(|| "/".to_string()),
-        service_description: if host_svcs.len() == 1 {
-            Some(host_svcs[0].description.clone())
-        } else if !host_svcs.is_empty() {
-            Some(format!("{} Service Bermasalah", host_svcs.len()))
-        } else {
-            Some("Laporan Status Host".to_string())
-        },
-        severity,
-        output: summary_lines.join("\n"),
-        duration_seconds: host.map(|h| h.state_age_seconds).unwrap_or(0),
-        is_test: false,
+        if include_supervisor {
+            let mut sup_res =
+                dispatch_scheduled_digest(&state.store, &settings, "ATASAN", "MANUAL", &host_alerts).await;
+            all_res.append(&mut sup_res);
+        }
+        all_res
+    } else {
+        let inc = IncidentPayload {
+            host_name: host_name.to_string(),
+            host_address: host.map(|h| h.address.clone()).unwrap_or_else(|| "-".to_string()),
+            folder: host.map(|h| h.folder.clone()).unwrap_or_else(|| "/".to_string()),
+            service_description: Some("Laporan Status Host".to_string()),
+            severity: "INFO".to_string(),
+            output: if custom_note.is_empty() {
+                "Seluruh service perangkat ini saat ini terpantau normal.".to_string()
+            } else {
+                custom_note.to_string()
+            },
+            duration_seconds: host.map(|h| h.state_age_seconds).unwrap_or(0),
+            is_test: false,
+        };
+        dispatch_incident(&state.store, &settings, &inc, true, include_supervisor).await
     };
-
-    let results = dispatch_incident(&state.store, &settings, &inc, true, include_supervisor).await;
     if results.is_empty() {
         return (
             StatusCode::BAD_REQUEST,

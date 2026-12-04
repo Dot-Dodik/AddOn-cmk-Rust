@@ -176,6 +176,14 @@ impl SettingsStore {
             if let Some(arr) = rules.get("supervisorScheduleTimes").and_then(|v| v.as_array()) {
                 cur.alert_rules.supervisor_schedule_times = sanitize_time_list(arr);
             }
+            if let Some(sig) = rules.get("signatureTitle").and_then(|v| v.as_str()) {
+                let trimmed = sig.trim();
+                cur.alert_rules.signature_title = if trimmed.is_empty() {
+                    "Monitoring Center".to_string()
+                } else {
+                    trimmed.to_string()
+                };
+            }
         }
 
         self.save_unlocked(&cur).await?;

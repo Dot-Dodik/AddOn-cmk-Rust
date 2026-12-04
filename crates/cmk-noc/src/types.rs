@@ -235,6 +235,10 @@ fn default_sup_times() -> Vec<String> {
     vec!["16:00".to_string()]
 }
 
+fn default_signature_title() -> String {
+    "Monitoring Center".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertRulesConfig {
@@ -259,6 +263,8 @@ pub struct AlertRulesConfig {
     pub user_schedule_times: Vec<String>,
     #[serde(default = "default_sup_times")]
     pub supervisor_schedule_times: Vec<String>,
+    #[serde(default = "default_signature_title")]
+    pub signature_title: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -346,6 +352,7 @@ impl Default for NocSettings {
                 noc_schedule_times: default_noc_times(),
                 user_schedule_times: default_user_times(),
                 supervisor_schedule_times: default_sup_times(),
+                signature_title: default_signature_title(),
             },
             contacts: HashMap::new(),
             logs: Vec::new(),

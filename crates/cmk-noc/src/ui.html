@@ -503,7 +503,7 @@
             <input id="stWeekdaysOnly" type="checkbox" /> Hanya Hari Kerja (Senin &ndash; Jumat)
           </label>
         </div>
-        <div style="display:grid;grid-template-columns:1.4fr 1fr;gap:8px">
+        <div style="display:grid;grid-template-columns:1.3fr 0.8fr 1.1fr;gap:8px">
           <div class="field">
             <label>Mode Waktu Pengiriman</label>
             <select id="stSchedMode" onchange="toggleScheduleModeUI()">
@@ -520,6 +520,10 @@
               <option value="9">WIT (UTC+9)</option>
               <option value="0">UTC (+0)</option>
             </select>
+          </div>
+          <div class="field">
+            <label>Footer / Nama Organisasi</label>
+            <input id="stSignature" type="text" placeholder="Monitoring Center - Nama Perusahaan" />
           </div>
         </div>
       </div>
@@ -674,6 +678,7 @@
   <script>
     let SNAP = null;
     let CONTACTS = {};
+    let SIGNATURE_TITLE = 'Monitoring Center';
     let FILTER = 'all';
     let ALERT_FILTER = 'active';
     let VIEW = 'hosts';
@@ -685,6 +690,7 @@
         const r = await fetch('/api/notifications/settings');
         const s = await r.json();
         CONTACTS = s.contacts || {};
+        if (s.alertRules?.signatureTitle) SIGNATURE_TITLE = s.alertRules.signatureTitle;
       } catch (_) {}
     }
 
@@ -1166,24 +1172,84 @@
       }
     }
 
-    function buildHostMessageText(hostName) {
-      const h = SNAP?.hosts.find(x => x.name === hostName);
-      const svcs = (SNAP?.services || []).filter(s => s.hostName === hostName && s.state !== 'OK');
-      const picName = (document.getElementById('hmPicName')?.value || '').trim();
-      const lines = [
-        'Halo' + (picName ? ' ' + picName : '') + ',',
-        'Informasi status monitoring perangkat Anda dari Checkmk NOC:',
-        '- Host: ' + hostName + (h ? ' (' + h.address + ')' : ''),
-        '- Status: ' + (h ? h.state : '-'),
-        ''
-      ];
-      if (svcs.length) {
-        lines.push('Service yang perlu perhatian:');
-        svcs.slice(0, 12).forEach(s => lines.push('- [' + s.state + '] ' + s.description + ': ' + s.output));
-      } else {
-        lines.push('Seluruh service saat ini terpantau normal.');
+    function humanizeServiceJs(hostName, s) {
+      const icon = s.state === 'CRIT' ? '🔴' : '🟠';
+      const d = (s.description || '').toLowerCase();
+      const out = (s.output || '').replace(/\(!+\)/g, '').trim();
+      const idDec = v => String(v || '').replace(/\./g, ',');
+      if (d.startsWith('storage_usage') || d.startsWith('filesystem')) {
+        const mPart = out.match(/partition:\s*([^|,(]+)/i);
+        const drive = mPart ? mPart[1].trim() : (d.startsWith('storage_usage_') ? (s.description.slice(14).trim().toUpperCase() + ':') : 'Utama');
+        const mUsed = out.match(/used:\s*([0-9.,]+%)/i) || out.match(/([0-9.,]+%)/);
+        const mFree = out.match(/free:\s*([^|,]+)/i);
+        const mTot = out.match(/total:\s*([^|,]+)/i);
+        const bullet = (mUsed && mFree && mTot)
+          ? `${icon} Disk ${drive} terpakai ${idDec(mUsed[1])} (sisa ${idDec(mFree[1].trim())} dari ${idDec(mTot[1].trim())})`
+          : `${icon} Disk ${drive}: ${out}`;
+        return {
+          headline: s.state === 'CRIT' ? `Ruang penyimpanan ${hostName} sudah penuh / kritis!` : `Ruang penyimpanan ${hostName} hampir penuh!`,
+          bullet,
+          action: 'Mohon hari ini hapus file yang tidak diperlukan dan kosongkan Recycle Bin. Jika masih penuh, hubungi tim IT.'
+        };
       }
-      lines.push('', 'Terima kasih,', 'IT Support / NOC');
+      if (d.includes('battery_health') || d.includes('health_battery')) {
+        const mh = out.match(/health\)\s*:\s*([0-9.,]+%)/i) || out.match(/health:\s*([0-9.,]+%)/i);
+        return {
+          headline: s.state === 'CRIT' ? `Baterai ${hostName} dalam kondisi kritis!` : `Kesehatan baterai ${hostName} mulai menurun!`,
+          bullet: mh ? `${icon} Kesehatan baterai tersisa ${idDec(mh[1])}` : `${icon} Baterai: ${out}`,
+          action: 'Mohon pantau daya tahan baterai perangkat dan hubungi tim IT untuk pemeriksaan atau penggantian baterai.'
+        };
+      }
+      if (d.includes('health_storage') || d.includes('storage_health') || d.startsWith('smart')) {
+        const mh = out.match(/health:\s*([0-9.,]+%)/i);
+        return {
+          headline: s.state === 'CRIT' ? `Kesehatan SSD/HDD ${hostName} kritis!` : `Kesehatan SSD/HDD ${hostName} mulai menurun!`,
+          bullet: mh ? `${icon} Kesehatan SSD/HDD (${s.description}): tersisa ${idDec(mh[1])}` : `${icon} ${s.description}: ${out}`,
+          action: 'Segera backup data penting hari ini dan hubungi tim IT untuk pemeriksaan atau penggantian SSD/HDD.'
+        };
+      }
+      return {
+        headline: `Perangkat ${hostName} memerlukan perhatian!`,
+        bullet: `${icon} ${s.description}: ${out}`,
+        action: 'Mohon koordinasikan dengan tim IT untuk pemeriksaan lebih lanjut.'
+      };
+    }
+
+    function buildHostMessageText(hostName) {
+      const svcs = (SNAP?.services || [])
+        .filter(s => s.hostName === hostName && (s.state === 'CRIT' || s.state === 'WARN'))
+        .sort((a, b) => (a.state === 'CRIT' ? 0 : 1) - (b.state === 'CRIT' ? 0 : 1));
+      const picName = (document.getElementById('hmPicName')?.value || '').trim();
+      const now = new Date();
+      const pad = n => String(n).padStart(2, '0');
+      const stamp = `${pad(now.getDate())}-${pad(now.getMonth() + 1)}-${now.getFullYear()}, ${pad(now.getHours())}:${pad(now.getMinutes())} WIB`;
+      const lines = ['=== LAPORAN TERJADWAL CHECKMK ===', 'Halo ' + (picName || 'User / IT Ops') + ',', ''];
+      if (svcs.length === 1) {
+        const hu = humanizeServiceJs(hostName, svcs[0]);
+        lines.push(hu.headline, '', hu.bullet, '', '👉 ' + hu.action);
+      } else if (svcs.length > 1) {
+        const cCnt = svcs.filter(s => s.state === 'CRIT').length;
+        const wCnt = svcs.filter(s => s.state === 'WARN').length;
+        const parts = [];
+        if (cCnt) parts.push(cCnt + ' Critical');
+        if (wCnt) parts.push(wCnt + ' Warning');
+        lines.push(`Terdeteksi ${svcs.length} temuan pada ${hostName} (${parts.join(', ')})!`, '');
+        const acts = [];
+        svcs.slice(0, 15).forEach(s => {
+          const hu = humanizeServiceJs(hostName, s);
+          lines.push(hu.bullet);
+          if (!acts.includes(hu.action)) acts.push(hu.action);
+        });
+        lines.push('');
+        if (acts.length === 1) lines.push('👉 ' + acts[0]);
+        else {
+          lines.push('👉 Saran tindakan hari ini:');
+          acts.forEach(a => lines.push('- ' + a));
+        }
+      } else {
+        lines.push(`Perangkat ${hostName} saat ini terpantau normal.`);
+      }
+      lines.push('', SIGNATURE_TITLE, 'Dikirim otomatis: ' + stamp);
       return lines.join('\n');
     }
 
@@ -1419,6 +1485,7 @@
       document.getElementById('stWeekdaysOnly').checked = !!ar.scheduleWeekdaysOnly;
       document.getElementById('stSchedMode').value = ar.scheduleMode || 'daily_schedule';
       document.getElementById('stTzOffset').value = String(ar.timezoneOffsetHours ?? 7);
+      document.getElementById('stSignature').value = ar.signatureTitle || 'Monitoring Center';
       document.getElementById('stCooldown').value = ar.cooldownMinutes ?? 60;
       document.getElementById('stEscalate').value = ar.escalateToSupervisorAfterMin ?? 120;
 
@@ -1479,6 +1546,7 @@
           scheduleWeekdaysOnly: document.getElementById('stWeekdaysOnly').checked,
           scheduleMode: document.getElementById('stSchedMode').value,
           timezoneOffsetHours: Number(document.getElementById('stTzOffset').value || 7),
+          signatureTitle: document.getElementById('stSignature').value,
           nocScheduleTimes: SCHED_TIMES.noc,
           userScheduleTimes: SCHED_TIMES.user,
           supervisorScheduleTimes: SCHED_TIMES.sup,
@@ -1515,6 +1583,7 @@
         body: JSON.stringify(payload)
       });
       const d = await r.json();
+      if (d.ok && payload.alertRules.signatureTitle) SIGNATURE_TITLE = payload.alertRules.signatureTitle;
       const fb = document.getElementById('stFeedback');
       fb.style.color = d.ok ? 'var(--ok)' : 'var(--crit)';
       fb.textContent = d.ok ? 'Pengaturan berhasil disimpan!' : ('Gagal: ' + d.error);

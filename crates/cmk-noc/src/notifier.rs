@@ -1,12 +1,13 @@
 use crate::store::SettingsStore;
-use crate::types::{NocSettings, NotificationLogEntry, SmtpConfig, TelegramConfig, WhatsAppConfig};
-use chrono::Utc;
+use crate::types::{AlertItem, NocSettings, NotificationLogEntry, SmtpConfig, TelegramConfig, WhatsAppConfig};
+use chrono::{FixedOffset, Utc};
 use lettre::message::{header::ContentType, Mailbox, Message};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -300,6 +301,7 @@ pub async fn dispatch_incident(
     }
 
     if send_supervisor {
+        let mut added_sup = false;
         if let Some(p) = profile {
             if !p.supervisor.email.is_empty()
                 || !p.supervisor.telegram_chat_id.is_empty()
@@ -312,7 +314,21 @@ pub async fn dispatch_incident(
                     p.supervisor.telegram_chat_id.clone(),
                     p.supervisor.whatsapp_number.clone(),
                 ));
+                added_sup = true;
             }
+        }
+        if !added_sup
+            && (!settings.smtp.default_supervisor_to.is_empty()
+                || !settings.telegram.default_supervisor_chat_id.is_empty()
+                || !settings.whatsapp.default_supervisor_target.is_empty())
+        {
+            roles.push((
+                "ATASAN",
+                "Atasan / Supervisor".to_string(),
+                settings.smtp.default_supervisor_to.clone(),
+                settings.telegram.default_supervisor_chat_id.clone(),
+                settings.whatsapp.default_supervisor_target.clone(),
+            ));
         }
     }
 
@@ -362,6 +378,281 @@ pub async fn dispatch_incident(
     }
 
     results
+}
+
+pub fn tz_label(offset_hours: i32) -> &'static str {
+    match offset_hours {
+        7 => "WIB",
+        8 => "WITA",
+        9 => "WIT",
+        0 => "UTC",
+        _ => "LOCAL",
+    }
+}
+
+/// Group active alerts by unique recipient for a specific role ("NOC" | "PIC" | "ATASAN")
+/// and send 1 clean scheduled digest message per recipient.
+pub async fn dispatch_scheduled_digest(
+    store: &SettingsStore,
+    settings: &NocSettings,
+    target_role: &str,
+    slot_hm: &str,
+    alerts: &[AlertItem],
+) -> Vec<SendAttemptResult> {
+    let mut results = Vec::new();
+    if alerts.is_empty() {
+        return results;
+    }
+
+    let mut email_buckets: BTreeMap<String, (String, Vec<&AlertItem>)> = BTreeMap::new();
+    let mut wa_buckets: BTreeMap<String, (String, Vec<&AlertItem>)> = BTreeMap::new();
+    let mut tg_buckets: BTreeMap<String, (String, Vec<&AlertItem>)> = BTreeMap::new();
+
+    for alert in alerts {
+        let profile = settings.contacts.get(&alert.host_name);
+        let (name, email, tg_chat, wa_num) = match target_role {
+            "PIC" => {
+                let Some(p) = profile else { continue };
+                (
+                    p.pic.name.clone(),
+                    p.pic.email.trim().to_string(),
+                    p.pic.telegram_chat_id.trim().to_string(),
+                    p.pic.whatsapp_number.trim().to_string(),
+                )
+            }
+            "ATASAN" => {
+                if let Some(p) = profile {
+                    let has_sup = !p.supervisor.email.trim().is_empty()
+                        || !p.supervisor.telegram_chat_id.trim().is_empty()
+                        || !p.supervisor.whatsapp_number.trim().is_empty();
+                    if has_sup {
+                        (
+                            p.supervisor.name.clone(),
+                            p.supervisor.email.trim().to_string(),
+                            p.supervisor.telegram_chat_id.trim().to_string(),
+                            p.supervisor.whatsapp_number.trim().to_string(),
+                        )
+                    } else {
+                        (
+                            "Atasan / Supervisor".to_string(),
+                            settings.smtp.default_supervisor_to.trim().to_string(),
+                            settings.telegram.default_supervisor_chat_id.trim().to_string(),
+                            settings.whatsapp.default_supervisor_target.trim().to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "Atasan / Supervisor".to_string(),
+                        settings.smtp.default_supervisor_to.trim().to_string(),
+                        settings.telegram.default_supervisor_chat_id.trim().to_string(),
+                        settings.whatsapp.default_supervisor_target.trim().to_string(),
+                    )
+                }
+            }
+            _ => {
+                // "NOC" / IT Ops
+                if let Some(p) = profile {
+                    let has_ops = !p.it_ops.email.trim().is_empty()
+                        || !p.it_ops.telegram_chat_id.trim().is_empty()
+                        || !p.it_ops.whatsapp_number.trim().is_empty();
+                    if has_ops {
+                        (
+                            p.it_ops.name.clone(),
+                            p.it_ops.email.trim().to_string(),
+                            p.it_ops.telegram_chat_id.trim().to_string(),
+                            p.it_ops.whatsapp_number.trim().to_string(),
+                        )
+                    } else {
+                        (
+                            "Tim NOC / IT Ops".to_string(),
+                            settings.smtp.default_to.trim().to_string(),
+                            settings.telegram.default_chat_id.trim().to_string(),
+                            settings.whatsapp.default_target.trim().to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "Tim NOC / IT Ops".to_string(),
+                        settings.smtp.default_to.trim().to_string(),
+                        settings.telegram.default_chat_id.trim().to_string(),
+                        settings.whatsapp.default_target.trim().to_string(),
+                    )
+                }
+            }
+        };
+
+        if !email.is_empty() {
+            email_buckets
+                .entry(email)
+                .or_insert_with(|| (name.clone(), Vec::new()))
+                .1
+                .push(alert);
+        }
+        if !wa_num.is_empty() {
+            wa_buckets
+                .entry(wa_num)
+                .or_insert_with(|| (name.clone(), Vec::new()))
+                .1
+                .push(alert);
+        }
+        if !tg_chat.is_empty() {
+            tg_buckets
+                .entry(tg_chat)
+                .or_insert_with(|| (name.clone(), Vec::new()))
+                .1
+                .push(alert);
+        }
+    }
+
+    let offset_sec = settings.alert_rules.timezone_offset_hours * 3600;
+    let tz = FixedOffset::east_opt(offset_sec).unwrap_or_else(|| FixedOffset::east_opt(7 * 3600).unwrap());
+    let local_now = Utc::now().with_timezone(&tz);
+    let tz_name = tz_label(settings.alert_rules.timezone_offset_hours);
+    let role_title = match target_role {
+        "PIC" => "User / PIC",
+        "ATASAN" => "Atasan / Supervisor",
+        _ => "NOC / IT Ops",
+    };
+
+    if settings.smtp.enabled {
+        for (email, (name, items)) in email_buckets {
+            let (subject, plain, _) = build_digest_content(
+                role_title,
+                &name,
+                slot_hm,
+                tz_name,
+                &local_now.format("%Y-%m-%d %H:%M").to_string(),
+                &items,
+            );
+            let outcome = send_smtp_email(&settings.smtp, &email, &subject, &plain).await;
+            let host_tag = format!("JADWAL {slot_hm} ({} item)", items.len());
+            record_attempt(store, &mut results, "EMAIL", target_role, &host_tag, &email, outcome).await;
+        }
+    }
+
+    if settings.whatsapp.enabled {
+        for (wa_num, (name, items)) in wa_buckets {
+            let (_, plain, _) = build_digest_content(
+                role_title,
+                &name,
+                slot_hm,
+                tz_name,
+                &local_now.format("%Y-%m-%d %H:%M").to_string(),
+                &items,
+            );
+            let outcome = send_whatsapp_webhook(&settings.whatsapp, &wa_num, &plain).await;
+            let host_tag = format!("JADWAL {slot_hm} ({} item)", items.len());
+            record_attempt(store, &mut results, "WHATSAPP", target_role, &host_tag, &wa_num, outcome).await;
+        }
+    }
+
+    if settings.telegram.enabled {
+        for (tg_chat, (name, items)) in tg_buckets {
+            let (_, _, html) = build_digest_content(
+                role_title,
+                &name,
+                slot_hm,
+                tz_name,
+                &local_now.format("%Y-%m-%d %H:%M").to_string(),
+                &items,
+            );
+            let outcome = send_telegram_message(&settings.telegram, &tg_chat, &html).await;
+            let host_tag = format!("JADWAL {slot_hm} ({} item)", items.len());
+            record_attempt(store, &mut results, "TELEGRAM", target_role, &host_tag, &tg_chat, outcome).await;
+        }
+    }
+
+    results
+}
+
+fn build_digest_content(
+    role_title: &str,
+    contact_name: &str,
+    slot_hm: &str,
+    tz_name: &str,
+    timestamp_str: &str,
+    items: &[&AlertItem],
+) -> (String, String, String) {
+    let down_cnt = items.iter().filter(|a| a.severity == "DOWN").count();
+    let crit_cnt = items.iter().filter(|a| a.severity == "CRITICAL").count();
+    let warn_cnt = items.iter().filter(|a| a.severity == "WARNING").count();
+
+    let subject = format!(
+        "[NOC JADWAL {slot_hm} {tz_name}] Laporan {role_title} — {} Temuan ({} Down, {} Crit, {} Warn)",
+        items.len(),
+        down_cnt,
+        crit_cnt,
+        warn_cnt
+    );
+
+    let greet = if contact_name.is_empty() {
+        format!("Halo {role_title},")
+    } else {
+        format!("Halo {contact_name} ({role_title}),")
+    };
+
+    let mut plain = vec![
+        format!("=== LAPORAN TERJADWAL CHECKMK NOC ({slot_hm} {tz_name}) ==="),
+        greet.clone(),
+        format!("Waktu Kirim : {timestamp_str} {tz_name}"),
+        format!(
+            "Ringkasan   : {} temuan aktif ({} Jaringan Down, {} Critical, {} Warning)",
+            items.len(),
+            down_cnt,
+            crit_cnt,
+            warn_cnt
+        ),
+        String::new(),
+    ];
+
+    let mut html = vec![
+        format!(
+            "<b>[NOC JADWAL {} {}] Laporan {}</b>",
+            escape_html(slot_hm),
+            escape_html(tz_name),
+            escape_html(role_title)
+        ),
+        format!(
+            "Ringkasan: <b>{}</b> temuan ({} Down, {} Crit, {} Warn)",
+            items.len(),
+            down_cnt,
+            crit_cnt,
+            warn_cnt
+        ),
+    ];
+
+    for (idx, a) in items.iter().take(40).enumerate() {
+        let svc = a.service_description.as_deref().unwrap_or("HOST STATUS");
+        plain.push(format!(
+            "{}. [{}] {} ({}) — {}\n   Detail: {} (Durasi: {})",
+            idx + 1,
+            a.severity,
+            a.host_name,
+            a.host_address,
+            svc,
+            a.output,
+            format_duration(a.duration_seconds)
+        ));
+        if idx < 15 {
+            html.push(format!(
+                "• <b>[{}]</b> <code>{}</code> — {}: {}",
+                escape_html(&a.severity),
+                escape_html(&a.host_name),
+                escape_html(svc),
+                escape_html(&a.output)
+            ));
+        }
+    }
+    if items.len() > 40 {
+        plain.push(format!("... dan {} temuan lainnya di Dashboard NOC.", items.len() - 40));
+    }
+    if items.len() > 15 {
+        html.push(format!("<i>... dan {} temuan lainnya di Dashboard NOC.</i>", items.len() - 15));
+    }
+    plain.push(String::new());
+    plain.push("Pesan ini dikirim otomatis sesuai jadwal Checkmk NOC Command Center.".to_string());
+
+    (subject, plain.join("\n"), html.join("\n"))
 }
 
 async fn record_attempt(

@@ -187,6 +187,8 @@ pub struct SmtpConfig {
     pub from_header: String,
     pub starttls: bool,
     pub default_to: String,
+    #[serde(default)]
+    pub default_supervisor_to: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +199,8 @@ pub struct TelegramConfig {
     pub bot_token: String,
     pub default_chat_id: String,
     pub default_thread_id: String,
+    #[serde(default)]
+    pub default_supervisor_chat_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +211,28 @@ pub struct WhatsAppConfig {
     #[serde(default)]
     pub bearer_token: String,
     pub default_target: String,
+    #[serde(default)]
+    pub default_supervisor_target: String,
+}
+
+fn default_schedule_mode() -> String {
+    "daily_schedule".to_string()
+}
+
+fn default_tz_offset() -> i32 {
+    7
+}
+
+fn default_noc_times() -> Vec<String> {
+    vec!["08:00".to_string(), "13:00".to_string()]
+}
+
+fn default_user_times() -> Vec<String> {
+    vec!["09:00".to_string(), "14:00".to_string()]
+}
+
+fn default_sup_times() -> Vec<String> {
+    vec!["16:00".to_string()]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +245,20 @@ pub struct AlertRulesConfig {
     pub notify_up_critical: bool,
     pub notify_up_warning: bool,
     pub notify_host_down: bool,
+    /// "daily_schedule" | "interval" | "both"
+    #[serde(default = "default_schedule_mode")]
+    pub schedule_mode: String,
+    /// UTC offset in hours (default 7 for WIB / Asia/Jakarta)
+    #[serde(default = "default_tz_offset")]
+    pub timezone_offset_hours: i32,
+    #[serde(default)]
+    pub schedule_weekdays_only: bool,
+    #[serde(default = "default_noc_times")]
+    pub noc_schedule_times: Vec<String>,
+    #[serde(default = "default_user_times")]
+    pub user_schedule_times: Vec<String>,
+    #[serde(default = "default_sup_times")]
+    pub supervisor_schedule_times: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -276,18 +316,21 @@ impl Default for NocSettings {
                 from_header: "Checkmk NOC Alert <alert@company.local>".to_string(),
                 starttls: true,
                 default_to: String::new(),
+                default_supervisor_to: String::new(),
             },
             telegram: TelegramConfig {
                 enabled: false,
                 bot_token: String::new(),
                 default_chat_id: String::new(),
                 default_thread_id: String::new(),
+                default_supervisor_chat_id: String::new(),
             },
             whatsapp: WhatsAppConfig {
                 enabled: false,
                 webhook_url: String::new(),
                 bearer_token: String::new(),
                 default_target: String::new(),
+                default_supervisor_target: String::new(),
             },
             alert_rules: AlertRulesConfig {
                 auto_dispatch_enabled: false,
@@ -297,6 +340,12 @@ impl Default for NocSettings {
                 notify_up_critical: true,
                 notify_up_warning: false,
                 notify_host_down: true,
+                schedule_mode: default_schedule_mode(),
+                timezone_offset_hours: default_tz_offset(),
+                schedule_weekdays_only: false,
+                noc_schedule_times: default_noc_times(),
+                user_schedule_times: default_user_times(),
+                supervisor_schedule_times: default_sup_times(),
             },
             contacts: HashMap::new(),
             logs: Vec::new(),

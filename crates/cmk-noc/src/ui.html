@@ -275,6 +275,20 @@
     .log-item { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--border-soft); }
     .log-item:last-child { border-bottom: none; }
     .pic-tag { font-size: 9.5px; color: var(--accent); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 95px; }
+    .sched-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 10px 0 12px; }
+    .sched-card { background: var(--bg-inset); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+    .sched-card .st-title { font-size: 11.5px; font-weight: 700; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; }
+    .time-chips { display: flex; flex-wrap: wrap; gap: 5px; min-height: 26px; margin-bottom: 8px; }
+    .time-chip {
+      display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 700; background: var(--ok-soft); color: var(--ok); border: 1px solid rgba(16,185,129,0.35);
+    }
+    .time-chip button { background: none; border: none; color: inherit; cursor: pointer; font-weight: 800; font-size: 12px; line-height: 1; padding: 0; }
+    .time-add-row { display: flex; gap: 5px; align-items: center; }
+    .time-add-row input[type="time"] {
+      flex: 1; min-width: 0; background: var(--bg-surface); border: 1px solid var(--border); color: var(--text-main);
+      padding: 5px 7px; border-radius: 7px; font-size: 12px;
+    }
 
     @media (max-width: 1420px) {
       .global-banner { grid-template-columns: 1fr; }
@@ -285,7 +299,7 @@
       .alert-panel { position: static; max-height: 520px; }
     }
     @media (max-width: 760px) {
-      .host-grid, .global-chips, .form-grid, .form-grid-4 { grid-template-columns: 1fr; }
+      .host-grid, .global-chips, .form-grid, .form-grid-4, .sched-grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -475,7 +489,7 @@
         <button class="btn" onclick="closeModal('settingsModal')">&#10005;</button>
       </div>
 
-      <div class="form-grid" style="align-items:center">
+      <div class="form-grid" style="align-items:start">
         <div>
           <label class="chk-row" style="margin-bottom:8px">
             <input id="stAutoDispatch" type="checkbox" /> Aktifkan Pengiriman Alert Otomatis
@@ -485,13 +499,73 @@
             <label class="chk-row" style="font-size:11.5px;font-weight:500"><input id="stNotifyWarn" type="checkbox" /> UP Warning</label>
             <label class="chk-row" style="font-size:11.5px;font-weight:500"><input id="stNotifyDown" type="checkbox" checked /> Jaringan Down</label>
           </div>
+          <label class="chk-row" style="font-size:11.5px;font-weight:500;margin-top:8px">
+            <input id="stWeekdaysOnly" type="checkbox" /> Hanya Hari Kerja (Senin &ndash; Jumat)
+          </label>
+        </div>
+        <div style="display:grid;grid-template-columns:1.4fr 1fr;gap:8px">
+          <div class="field">
+            <label>Mode Waktu Pengiriman</label>
+            <select id="stSchedMode" onchange="toggleScheduleModeUI()">
+              <option value="daily_schedule">Jadwal Jam Harian (NOC / User / Atasan)</option>
+              <option value="interval">Real-Time Cooldown (Menit)</option>
+              <option value="both">Gabungan (Jadwal Jam + Real-Time)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Zona Waktu</label>
+            <select id="stTzOffset">
+              <option value="7">WIB (UTC+7)</option>
+              <option value="8">WITA (UTC+8)</option>
+              <option value="9">WIT (UTC+9)</option>
+              <option value="0">UTC (+0)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- DAILY CLOCK SCHEDULE PER ROLE -->
+      <div id="stDailyBox">
+        <div style="font-size:12px;font-weight:700;color:var(--text-sub);margin-top:4px">
+          &#128339; Jadwal Jam Pengiriman Otomatis per Peran (Pilih jam lalu klik + Tambah)
+        </div>
+        <div class="sched-grid">
+          <div class="sched-card">
+            <div class="st-title"><span>1. Jam Kirim ke NOC / IT Ops</span><span class="badge badge-info" style="font-size:9.5px;padding:1px 6px">NOC</span></div>
+            <div id="chipsNoc" class="time-chips mono"></div>
+            <div class="time-add-row">
+              <input id="pickNocTime" type="time" value="08:00" />
+              <button class="btn" style="padding:5px 8px;font-size:11px" onclick="addScheduleTime('noc')">+ Tambah</button>
+            </div>
+          </div>
+          <div class="sched-card">
+            <div class="st-title"><span>2. Jam Kirim ke User / PIC</span><span class="badge badge-ok" style="font-size:9.5px;padding:1px 6px">USER</span></div>
+            <div id="chipsUser" class="time-chips mono"></div>
+            <div class="time-add-row">
+              <input id="pickUserTime" type="time" value="09:00" />
+              <button class="btn" style="padding:5px 8px;font-size:11px" onclick="addScheduleTime('user')">+ Tambah</button>
+            </div>
+          </div>
+          <div class="sched-card">
+            <div class="st-title"><span>3. Jam Kirim ke Atasan</span><span class="badge badge-warn" style="font-size:9.5px;padding:1px 6px">ATASAN</span></div>
+            <div id="chipsSup" class="time-chips mono"></div>
+            <div class="time-add-row">
+              <input id="pickSupTime" type="time" value="16:00" />
+              <button class="btn" style="padding:5px 8px;font-size:11px" onclick="addScheduleTime('sup')">+ Tambah</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- INTERVAL COOLDOWN BOX (shown for interval / both mode) -->
+      <div id="stIntervalBox" class="form-grid" style="margin-bottom:8px">
+        <div class="field">
+          <label>Cooldown Notifikasi Real-Time (Menit)</label>
+          <input id="stCooldown" type="number" min="1" value="60" />
         </div>
         <div class="field">
-          <label>Cooldown Notifikasi (Menit) / Eskalasi Atasan (Menit)</label>
-          <div style="display:flex;gap:8px">
-            <input id="stCooldown" type="number" min="1" value="15" title="Cooldown antar notifikasi (menit)" />
-            <input id="stEscalate" type="number" min="0" value="15" title="Eskalasi ke Atasan setelah (menit)" />
-          </div>
+          <label>Eskalasi Real-Time ke Atasan Setelah (Menit)</label>
+          <input id="stEscalate" type="number" min="0" value="120" />
         </div>
       </div>
 
@@ -505,28 +579,34 @@
         <div class="field">
           <label>SMTP Host &amp; Port</label>
           <div style="display:flex;gap:6px">
-            <input id="smtpHost" type="text" placeholder="smtp.gmail.com / smtp.office365.com" />
+            <input id="smtpHost" type="text" placeholder="mail.company.co.id / smtp.gmail.com" />
             <input id="smtpPort" type="number" value="587" style="max-width:88px" />
           </div>
         </div>
         <div class="field">
           <label>Email Pengirim (Username Akun Email Anda)</label>
-          <input id="smtpUser" type="email" placeholder="emailanda@gmail.com" />
+          <input id="smtpUser" type="email" placeholder="emailanda@company.co.id" />
         </div>
       </div>
       <div class="form-grid">
         <div class="field">
-          <label>Password / App Password SMTP (Gmail: pakai App Password 16 huruf)</label>
-          <input id="smtpPass" type="password" placeholder="Masukkan App Password SMTP" />
+          <label>Password / App Password SMTP</label>
+          <input id="smtpPass" type="password" placeholder="Masukkan Password / App Password SMTP" />
         </div>
         <div class="field">
           <label>Nama &amp; Alamat Pengirim (From Header)</label>
-          <input id="smtpFrom" type="text" placeholder="IT NOC <emailanda@gmail.com>" />
+          <input id="smtpFrom" type="text" placeholder="Checkmk NOC Alert <emailanda@company.co.id>" />
         </div>
       </div>
-      <div class="field" style="margin-bottom:12px">
-        <label>Email Tujuan Default (dipakai jika host belum diisi Email User/PIC di kartu host)</label>
-        <input id="smtpTo" type="email" placeholder="noc-team@company.id" />
+      <div class="form-grid">
+        <div class="field">
+          <label>Email Tujuan Default NOC / IT Ops</label>
+          <input id="smtpTo" type="email" placeholder="noc-team@company.id" />
+        </div>
+        <div class="field">
+          <label>Email Tujuan Default Atasan / Supervisor (opsional)</label>
+          <input id="smtpSupTo" type="email" placeholder="manager-it@company.id" />
+        </div>
       </div>
 
       <hr style="border:none;border-top:1px solid var(--border-soft);margin:12px 0" />
@@ -544,9 +624,15 @@
           <input id="waToken" type="password" placeholder="Token gateway WA (jika ada)" />
         </div>
       </div>
-      <div class="field" style="margin-bottom:12px">
-        <label>Nomor / Grup WA Tujuan Default (format 628...)</label>
-        <input id="waTarget" type="text" placeholder="628123456789" />
+      <div class="form-grid">
+        <div class="field">
+          <label>No. / Grup WA Default NOC (format 628...)</label>
+          <input id="waTarget" type="text" placeholder="628123456789" />
+        </div>
+        <div class="field">
+          <label>No. WA Default Atasan / Supervisor (opsional)</label>
+          <input id="waSupTarget" type="text" placeholder="628987654321" />
+        </div>
       </div>
 
       <hr style="border:none;border-top:1px solid var(--border-soft);margin:12px 0" />
@@ -560,8 +646,11 @@
           <input id="tgToken" type="password" placeholder="123456:ABC-DEF..." />
         </div>
         <div class="field">
-          <label>Default Chat ID (opsional Thread ID pisah koma)</label>
-          <input id="tgChat" type="text" placeholder="-100123456789" />
+          <label>Chat ID Default NOC / Atasan (opsional)</label>
+          <div style="display:flex;gap:6px">
+            <input id="tgChat" type="text" placeholder="Chat ID NOC" />
+            <input id="tgSupChat" type="text" placeholder="Chat ID Atasan" />
+          </div>
         </div>
       </div>
 
@@ -1277,16 +1366,69 @@
       }
     }
 
+    let SCHED_TIMES = { noc: ['08:00', '13:00'], user: ['09:00', '14:00'], sup: ['16:00'] };
+
+    function toggleScheduleModeUI() {
+      const m = document.getElementById('stSchedMode').value;
+      document.getElementById('stDailyBox').style.display = (m === 'daily_schedule' || m === 'both') ? 'block' : 'none';
+      document.getElementById('stIntervalBox').style.display = (m === 'interval' || m === 'both') ? 'grid' : 'none';
+    }
+
+    function renderScheduleChips() {
+      const map = [
+        ['noc', 'chipsNoc'],
+        ['user', 'chipsUser'],
+        ['sup', 'chipsSup']
+      ];
+      for (const [key, elId] of map) {
+        const list = (SCHED_TIMES[key] || []).slice().sort();
+        SCHED_TIMES[key] = list;
+        const el = document.getElementById(elId);
+        if (!el) continue;
+        el.innerHTML = list.length
+          ? list.map(t => `<span class="time-chip">${esc(t)} <button type="button" onclick="removeScheduleTime('${key}','${esc(t)}')" title="Hapus jam">&times;</button></span>`).join('')
+          : '<span style="font-size:11px;color:var(--text-muted)">Belum ada jam dipilih</span>';
+      }
+    }
+
+    function addScheduleTime(role) {
+      const inputId = role === 'noc' ? 'pickNocTime' : (role === 'user' ? 'pickUserTime' : 'pickSupTime');
+      const val = (document.getElementById(inputId)?.value || '').trim();
+      if (!/^\d{2}:\d{2}$/.test(val)) return;
+      if (!SCHED_TIMES[role].includes(val)) {
+        SCHED_TIMES[role].push(val);
+        SCHED_TIMES[role].sort();
+        renderScheduleChips();
+      }
+    }
+
+    function removeScheduleTime(role, hm) {
+      SCHED_TIMES[role] = (SCHED_TIMES[role] || []).filter(t => t !== hm);
+      renderScheduleChips();
+    }
+
     async function openSettingsModal() {
       const r = await fetch('/api/notifications/settings');
       const s = await r.json();
       CONTACTS = s.contacts || {};
-      document.getElementById('stAutoDispatch').checked = !!s.alertRules?.autoDispatchEnabled;
-      document.getElementById('stNotifyCrit').checked = s.alertRules?.notifyUpCritical !== false;
-      document.getElementById('stNotifyWarn').checked = !!s.alertRules?.notifyUpWarning;
-      document.getElementById('stNotifyDown').checked = s.alertRules?.notifyHostDown !== false;
-      document.getElementById('stCooldown').value = s.alertRules?.cooldownMinutes ?? 15;
-      document.getElementById('stEscalate').value = s.alertRules?.escalateToSupervisorAfterMin ?? 15;
+      const ar = s.alertRules || {};
+      document.getElementById('stAutoDispatch').checked = !!ar.autoDispatchEnabled;
+      document.getElementById('stNotifyCrit').checked = ar.notifyUpCritical !== false;
+      document.getElementById('stNotifyWarn').checked = !!ar.notifyUpWarning;
+      document.getElementById('stNotifyDown').checked = ar.notifyHostDown !== false;
+      document.getElementById('stWeekdaysOnly').checked = !!ar.scheduleWeekdaysOnly;
+      document.getElementById('stSchedMode').value = ar.scheduleMode || 'daily_schedule';
+      document.getElementById('stTzOffset').value = String(ar.timezoneOffsetHours ?? 7);
+      document.getElementById('stCooldown').value = ar.cooldownMinutes ?? 60;
+      document.getElementById('stEscalate').value = ar.escalateToSupervisorAfterMin ?? 120;
+
+      SCHED_TIMES = {
+        noc: Array.isArray(ar.nocScheduleTimes) ? ar.nocScheduleTimes.slice() : ['08:00', '13:00'],
+        user: Array.isArray(ar.userScheduleTimes) ? ar.userScheduleTimes.slice() : ['09:00', '14:00'],
+        sup: Array.isArray(ar.supervisorScheduleTimes) ? ar.supervisorScheduleTimes.slice() : ['16:00']
+      };
+      renderScheduleChips();
+      toggleScheduleModeUI();
 
       document.getElementById('smtpEnabled').checked = !!s.smtp?.enabled;
       document.getElementById('smtpStarttls').checked = s.smtp?.starttls !== false;
@@ -1296,15 +1438,18 @@
       document.getElementById('smtpPass').value = s.smtp?.hasPassword ? '••••••••' : '';
       document.getElementById('smtpFrom').value = s.smtp?.fromHeader || '';
       document.getElementById('smtpTo').value = s.smtp?.defaultTo || '';
+      document.getElementById('smtpSupTo').value = s.smtp?.defaultSupervisorTo || '';
 
       document.getElementById('waEnabled').checked = !!s.whatsapp?.enabled;
       document.getElementById('waUrl').value = s.whatsapp?.webhookUrl || '';
       document.getElementById('waToken').value = s.whatsapp?.hasBearerToken ? '••••••••' : '';
       document.getElementById('waTarget').value = s.whatsapp?.defaultTarget || '';
+      document.getElementById('waSupTarget').value = s.whatsapp?.defaultSupervisorTarget || '';
 
       document.getElementById('tgEnabled').checked = !!s.telegram?.enabled;
       document.getElementById('tgToken').value = s.telegram?.hasBotToken ? '••••••••' : '';
       document.getElementById('tgChat').value = s.telegram?.defaultChatId || '';
+      document.getElementById('tgSupChat').value = s.telegram?.defaultSupervisorChatId || '';
 
       const logs = s.logs || [];
       document.getElementById('stLogCount').textContent = logs.length;
@@ -1331,13 +1476,20 @@
           notifyUpCritical: document.getElementById('stNotifyCrit').checked,
           notifyUpWarning: document.getElementById('stNotifyWarn').checked,
           notifyHostDown: document.getElementById('stNotifyDown').checked,
-          cooldownMinutes: Number(document.getElementById('stCooldown').value || 15),
-          escalateToSupervisorAfterMin: Number(document.getElementById('stEscalate').value || 15)
+          scheduleWeekdaysOnly: document.getElementById('stWeekdaysOnly').checked,
+          scheduleMode: document.getElementById('stSchedMode').value,
+          timezoneOffsetHours: Number(document.getElementById('stTzOffset').value || 7),
+          nocScheduleTimes: SCHED_TIMES.noc,
+          userScheduleTimes: SCHED_TIMES.user,
+          supervisorScheduleTimes: SCHED_TIMES.sup,
+          cooldownMinutes: Number(document.getElementById('stCooldown').value || 60),
+          escalateToSupervisorAfterMin: Number(document.getElementById('stEscalate').value || 120)
         },
         telegram: {
           enabled: document.getElementById('tgEnabled').checked,
           botToken: document.getElementById('tgToken').value,
-          defaultChatId: document.getElementById('tgChat').value
+          defaultChatId: document.getElementById('tgChat').value,
+          defaultSupervisorChatId: document.getElementById('tgSupChat').value
         },
         smtp: {
           enabled: document.getElementById('smtpEnabled').checked,
@@ -1347,13 +1499,15 @@
           username: document.getElementById('smtpUser').value,
           password: document.getElementById('smtpPass').value,
           fromHeader: document.getElementById('smtpFrom').value,
-          defaultTo: document.getElementById('smtpTo').value
+          defaultTo: document.getElementById('smtpTo').value,
+          defaultSupervisorTo: document.getElementById('smtpSupTo').value
         },
         whatsapp: {
           enabled: document.getElementById('waEnabled').checked,
           webhookUrl: document.getElementById('waUrl').value,
           bearerToken: document.getElementById('waToken').value,
-          defaultTarget: document.getElementById('waTarget').value
+          defaultTarget: document.getElementById('waTarget').value,
+          defaultSupervisorTarget: document.getElementById('waSupTarget').value
         }
       };
       const r = await fetch('/api/notifications/settings', {

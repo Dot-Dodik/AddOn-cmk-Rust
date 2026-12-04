@@ -88,6 +88,9 @@ impl SettingsStore {
             if let Some(v) = smtp.get("defaultTo").and_then(|v| v.as_str()) {
                 cur.smtp.default_to = v.trim().to_string();
             }
+            if let Some(v) = smtp.get("defaultSupervisorTo").and_then(|v| v.as_str()) {
+                cur.smtp.default_supervisor_to = v.trim().to_string();
+            }
         }
 
         if let Some(tg) = body.get("telegram") {
@@ -105,6 +108,9 @@ impl SettingsStore {
             if let Some(v) = tg.get("defaultThreadId").and_then(|v| v.as_str()) {
                 cur.telegram.default_thread_id = v.trim().to_string();
             }
+            if let Some(v) = tg.get("defaultSupervisorChatId").and_then(|v| v.as_str()) {
+                cur.telegram.default_supervisor_chat_id = v.trim().to_string();
+            }
         }
 
         if let Some(wa) = body.get("whatsapp") {
@@ -121,6 +127,9 @@ impl SettingsStore {
             }
             if let Some(v) = wa.get("defaultTarget").and_then(|v| v.as_str()) {
                 cur.whatsapp.default_target = v.trim().to_string();
+            }
+            if let Some(v) = wa.get("defaultSupervisorTarget").and_then(|v| v.as_str()) {
+                cur.whatsapp.default_supervisor_target = v.trim().to_string();
             }
         }
 
@@ -145,6 +154,27 @@ impl SettingsStore {
             }
             if let Some(b) = rules.get("notifyHostDown").and_then(|v| v.as_bool()) {
                 cur.alert_rules.notify_host_down = b;
+            }
+            if let Some(m) = rules.get("scheduleMode").and_then(|v| v.as_str()) {
+                cur.alert_rules.schedule_mode = match m {
+                    "interval" | "daily_schedule" | "both" => m.to_string(),
+                    _ => "daily_schedule".to_string(),
+                };
+            }
+            if let Some(tz) = rules.get("timezoneOffsetHours").and_then(|v| v.as_i64()) {
+                cur.alert_rules.timezone_offset_hours = (tz as i32).clamp(-12, 14);
+            }
+            if let Some(b) = rules.get("scheduleWeekdaysOnly").and_then(|v| v.as_bool()) {
+                cur.alert_rules.schedule_weekdays_only = b;
+            }
+            if let Some(arr) = rules.get("nocScheduleTimes").and_then(|v| v.as_array()) {
+                cur.alert_rules.noc_schedule_times = sanitize_time_list(arr);
+            }
+            if let Some(arr) = rules.get("userScheduleTimes").and_then(|v| v.as_array()) {
+                cur.alert_rules.user_schedule_times = sanitize_time_list(arr);
+            }
+            if let Some(arr) = rules.get("supervisorScheduleTimes").and_then(|v| v.as_array()) {
+                cur.alert_rules.supervisor_schedule_times = sanitize_time_list(arr);
             }
         }
 
@@ -193,6 +223,28 @@ impl SettingsStore {
     }
 }
 
+fn sanitize_time_list(arr: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(raw) = item.as_str() {
+            let s = raw.trim();
+            let parts: Vec<&str> = s.split(':').collect();
+            if parts.len() == 2 {
+                if let (Ok(h), Ok(m)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+                    if h <= 23 && m <= 59 {
+                        let norm = format!("{h:02}:{m:02}");
+                        if !out.contains(&norm) {
+                            out.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn to_public_json(s: &NocSettings) -> Value {
     json!({
         "smtp": {
@@ -204,18 +256,21 @@ fn to_public_json(s: &NocSettings) -> Value {
             "fromHeader": s.smtp.from_header,
             "starttls": s.smtp.starttls,
             "defaultTo": s.smtp.default_to,
+            "defaultSupervisorTo": s.smtp.default_supervisor_to,
         },
         "telegram": {
             "enabled": s.telegram.enabled,
             "hasBotToken": !s.telegram.bot_token.is_empty(),
             "defaultChatId": s.telegram.default_chat_id,
             "defaultThreadId": s.telegram.default_thread_id,
+            "defaultSupervisorChatId": s.telegram.default_supervisor_chat_id,
         },
         "whatsapp": {
             "enabled": s.whatsapp.enabled,
             "webhookUrl": s.whatsapp.webhook_url,
             "hasBearerToken": !s.whatsapp.bearer_token.is_empty(),
             "defaultTarget": s.whatsapp.default_target,
+            "defaultSupervisorTarget": s.whatsapp.default_supervisor_target,
         },
         "alertRules": s.alert_rules,
         "contacts": s.contacts,

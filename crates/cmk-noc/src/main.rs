@@ -9,7 +9,7 @@ mod types;
 use crate::alert_worker::spawn_alert_worker;
 use crate::cmk_client::{normalize_base_url, CmkClientManager};
 use crate::notifier::{
-    send_smtp_email, send_telegram_message, send_whatsapp_webhook, IncidentPayload,
+    dispatch_incident, send_smtp_email, send_telegram_message, send_whatsapp_webhook, IncidentPayload,
 };
 use crate::store::SettingsStore;
 use crate::types::{HostContactProfile, RuntimeConnectionConfig};
@@ -117,6 +117,7 @@ async fn main() {
             post(handle_upsert_contact).delete(handle_delete_contact),
         )
         .route("/api/notifications/test", post(handle_test_notification))
+        .route("/api/notifications/send-host", post(handle_send_host_notification))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_headers_middleware,
@@ -575,6 +576,133 @@ async fn handle_test_notification(
             StatusCode::BAD_GATEWAY,
             Json(json!({"ok": false, "error": e})),
         ),
+    }
+}
+
+async fn handle_send_host_notification(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    if !state.check_rate_limit(&format!("notify_host:{}", peer.ip()), 20) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"ok": false, "error": "Terlalu banyak permintaan pengiriman alert."})),
+        );
+    }
+
+    let host_name = body
+        .get("hostName")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim();
+    if host_name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Nama host tidak boleh kosong."})),
+        );
+    }
+
+    let include_supervisor = body
+        .get("includeSupervisor")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let custom_note = body
+        .get("note")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim();
+
+    let settings = state.store.load_raw().await;
+    if !settings.smtp.enabled && !settings.telegram.enabled && !settings.whatsapp.enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "Aktifkan minimal 1 kanal (SMTP Email / Telegram / WhatsApp) di menu Settings terlebih dahulu."})),
+        );
+    }
+
+    let snap = state.cmk.get_snapshot(false).await;
+    let host = snap.hosts.iter().find(|h| h.name == host_name);
+    let host_svcs: Vec<_> = snap
+        .services
+        .iter()
+        .filter(|s| s.host_name == host_name && s.state != crate::types::ServiceState::OK)
+        .collect();
+
+    let severity = if host.map(|h| h.state != crate::types::HostState::UP).unwrap_or(false) {
+        "DOWN".to_string()
+    } else if host_svcs.iter().any(|s| s.state == crate::types::ServiceState::CRIT) {
+        "CRITICAL".to_string()
+    } else if !host_svcs.is_empty() {
+        "WARNING".to_string()
+    } else {
+        "INFO".to_string()
+    };
+
+    let mut summary_lines = Vec::new();
+    if !custom_note.is_empty() {
+        summary_lines.push(format!("Catatan Operator: {custom_note}"));
+    }
+    if host_svcs.is_empty() {
+        summary_lines.push("Status perangkat saat ini terpantau normal / uji kirim manual.".to_string());
+    } else {
+        for s in host_svcs.iter().take(10) {
+            summary_lines.push(format!("- [{:?}] {}: {}", s.state, s.description, s.output));
+        }
+    }
+
+    let inc = IncidentPayload {
+        host_name: host_name.to_string(),
+        host_address: host.map(|h| h.address.clone()).unwrap_or_else(|| "-".to_string()),
+        folder: host.map(|h| h.folder.clone()).unwrap_or_else(|| "/".to_string()),
+        service_description: if host_svcs.len() == 1 {
+            Some(host_svcs[0].description.clone())
+        } else if !host_svcs.is_empty() {
+            Some(format!("{} Service Bermasalah", host_svcs.len()))
+        } else {
+            Some("Laporan Status Host".to_string())
+        },
+        severity,
+        output: summary_lines.join("\n"),
+        duration_seconds: host.map(|h| h.state_age_seconds).unwrap_or(0),
+        is_test: false,
+    };
+
+    let results = dispatch_incident(&state.store, &settings, &inc, true, include_supervisor).await;
+    if results.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Belum ada alamat Email / No. WA / Telegram tujuan yang diisi untuk host ini (atau Default di Settings)."
+            })),
+        );
+    }
+
+    let ok_cnt = results.iter().filter(|r| r.status == "OK").count();
+    let fail_cnt = results.len() - ok_cnt;
+    let first_err = results
+        .iter()
+        .find_map(|r| r.error.clone());
+
+    if ok_cnt > 0 {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "message": format!("Terkirim ke {ok_cnt} tujuan{}", if fail_cnt > 0 { format!(" ({fail_cnt} gagal)") } else { String::new() }),
+                "results": results
+            })),
+        )
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "error": first_err.unwrap_or_else(|| "Semua pengiriman notifikasi gagal.".to_string()),
+                "results": results
+            })),
+        )
     }
 }
 

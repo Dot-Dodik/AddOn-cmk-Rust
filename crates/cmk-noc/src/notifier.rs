@@ -126,9 +126,20 @@ pub async fn send_smtp_email(
     if cfg.host.trim().is_empty() || to_addr.trim().is_empty() {
         return Err("Host SMTP atau alamat tujuan kosong.".to_string());
     }
-    let from_mb: Mailbox = cfg
-        .from_header
+    let effective_from = {
+        let fh = cfg.from_header.trim();
+        let user = cfg.username.trim();
+        if (fh.is_empty() || fh.contains("company.local")) && user.contains('@') {
+            format!("Checkmk NOC <{user}>")
+        } else if !fh.is_empty() {
+            fh.to_string()
+        } else {
+            "Checkmk NOC <noc@localhost>".to_string()
+        }
+    };
+    let from_mb: Mailbox = effective_from
         .parse()
+        .or_else(|_| cfg.username.trim().parse())
         .or_else(|_| "Checkmk NOC <noc@localhost>".parse())
         .map_err(|e| format!("Format From Header tidak valid: {e}"))?;
     let to_mb: Mailbox = to_addr

@@ -156,14 +156,20 @@ impl SettingsStore {
         let _guard = self.lock.lock().await;
         let mut cur = self.load_unlocked().await;
         if let Some(prev) = cur.contacts.get(&profile.host_name) {
-            let is_blank = |c: &crate::types::ContactPerson| {
-                c.name.is_empty() && c.email.is_empty() && c.telegram_chat_id.is_empty() && c.whatsapp_number.is_empty()
-            };
-            if is_blank(&profile.pic) && is_blank(&profile.it_ops) && is_blank(&profile.supervisor) {
-                profile.pic = prev.pic.clone();
-                profile.it_ops = prev.it_ops.clone();
-                profile.supervisor = prev.supervisor.clone();
+            if profile.device_type == "__keep__" {
+                profile.device_type = prev.device_type.clone();
+            } else {
+                let is_blank = |c: &crate::types::ContactPerson| {
+                    c.name.is_empty() && c.email.is_empty() && c.telegram_chat_id.is_empty() && c.whatsapp_number.is_empty()
+                };
+                if is_blank(&profile.pic) && is_blank(&profile.it_ops) && is_blank(&profile.supervisor) {
+                    profile.pic = prev.pic.clone();
+                    profile.it_ops = prev.it_ops.clone();
+                    profile.supervisor = prev.supervisor.clone();
+                }
             }
+        } else if profile.device_type == "__keep__" {
+            profile.device_type.clear();
         }
         cur.contacts.insert(profile.host_name.clone(), profile);
         self.save_unlocked(&cur).await

@@ -253,11 +253,28 @@
     }
     .modal-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid var(--border-soft); }
     .form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-bottom: 12px; }
+    .form-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 8px; }
     .field label { display: block; font-size: 12px; font-weight: 600; color: var(--text-sub); margin-bottom: 4px; }
-    .field input, .field select {
+    .field input:not([type="checkbox"]), .field select {
       width: 100%; background: var(--bg-inset); border: 1px solid var(--border); color: var(--text-main);
       padding: 8px 10px; border-radius: 8px; font-size: 12.5px;
     }
+    input[type="checkbox"] { width: auto; accent-color: var(--ok); cursor: pointer; }
+    .chk-row { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; color: var(--text-main); cursor: pointer; }
+    .contact-panel {
+      background: var(--bg-inset); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px 14px; margin-bottom: 14px;
+    }
+    .contact-panel h4 { font-size: 12.5px; font-weight: 700; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .contact-panel .field input { padding: 6px 8px; font-size: 12px; background: var(--bg-surface); }
+    .contact-panel .field label { font-size: 11px; margin-bottom: 3px; }
+    .log-box {
+      max-height: 140px; overflow-y: auto; background: var(--bg-inset); border: 1px solid var(--border-soft);
+      border-radius: 8px; padding: 8px 10px; font-size: 11.5px; margin-top: 8px;
+    }
+    .log-item { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--border-soft); }
+    .log-item:last-child { border-bottom: none; }
+    .pic-tag { font-size: 9.5px; color: var(--accent); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 95px; }
 
     @media (max-width: 1420px) {
       .global-banner { grid-template-columns: 1fr; }
@@ -268,7 +285,7 @@
       .alert-panel { position: static; max-height: 520px; }
     }
     @media (max-width: 760px) {
-      .host-grid, .global-chips, .form-grid { grid-template-columns: 1fr; }
+      .host-grid, .global-chips, .form-grid, .form-grid-4 { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -389,7 +406,7 @@
 
   <!-- HOST DETAIL MODAL -->
   <div id="hostModal" class="modal-backdrop" onclick="if(event.target===this)closeModal('hostModal')">
-    <div class="modal">
+    <div class="modal" style="max-width:860px">
       <div class="modal-hdr">
         <div>
           <h3 id="hmTitle" style="font-size:16px">Detail Host</h3>
@@ -398,6 +415,7 @@
         <button class="btn" onclick="closeModal('hostModal')">Tutup &#10005;</button>
       </div>
       <div id="hmSummaryStrip" class="global-chips" style="margin-bottom:14px"></div>
+      <div id="hmContactBox" class="contact-panel"></div>
       <div id="hmServices"></div>
     </div>
   </div>
@@ -451,28 +469,94 @@
 
   <!-- NOTIFICATION SETTINGS MODAL -->
   <div id="settingsModal" class="modal-backdrop" onclick="if(event.target===this)closeModal('settingsModal')">
-    <div class="modal">
+    <div class="modal" style="max-width:820px">
       <div class="modal-hdr">
-        <h3>Pengaturan Eskalasi Alert (SMTP / Telegram / WhatsApp)</h3>
+        <h3>Pengaturan Pengirim &amp; Eskalasi Alert (SMTP / Telegram / WhatsApp)</h3>
         <button class="btn" onclick="closeModal('settingsModal')">&#10005;</button>
       </div>
-      <div class="form-grid">
-        <label style="display:flex;align-items:center;gap:8px;font-size:13px">
-          <input id="stAutoDispatch" type="checkbox" /> Aktifkan Pengiriman Alert Otomatis
-        </label>
+
+      <div class="form-grid" style="align-items:center">
+        <div>
+          <label class="chk-row" style="margin-bottom:8px">
+            <input id="stAutoDispatch" type="checkbox" /> Aktifkan Pengiriman Alert Otomatis
+          </label>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:4px">
+            <label class="chk-row" style="font-size:11.5px;font-weight:500"><input id="stNotifyCrit" type="checkbox" checked /> UP Critical</label>
+            <label class="chk-row" style="font-size:11.5px;font-weight:500"><input id="stNotifyWarn" type="checkbox" /> UP Warning</label>
+            <label class="chk-row" style="font-size:11.5px;font-weight:500"><input id="stNotifyDown" type="checkbox" checked /> Jaringan Down</label>
+          </div>
+        </div>
         <div class="field">
-          <label>Cooldown Antar Notifikasi (Menit) / Eskalasi Atasan (Menit)</label>
+          <label>Cooldown Notifikasi (Menit) / Eskalasi Atasan (Menit)</label>
           <div style="display:flex;gap:8px">
-            <input id="stCooldown" type="number" min="1" value="15" />
-            <input id="stEscalate" type="number" min="0" value="15" />
+            <input id="stCooldown" type="number" min="1" value="15" title="Cooldown antar notifikasi (menit)" />
+            <input id="stEscalate" type="number" min="0" value="15" title="Eskalasi ke Atasan setelah (menit)" />
           </div>
         </div>
       </div>
+
       <hr style="border:none;border-top:1px solid var(--border-soft);margin:12px 0" />
-      <h4 style="font-size:13px;margin-bottom:8px">Telegram Bot</h4>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
+        <label class="chk-row"><input id="smtpEnabled" type="checkbox" /> SMTP Email Pengirim (Gmail / Outlook / Email Kantor Anda)</label>
+        <label class="chk-row" style="font-size:11.5px;font-weight:500"><input id="smtpStarttls" type="checkbox" checked /> Gunakan STARTTLS (Port 587)</label>
+      </div>
       <div class="form-grid">
         <div class="field">
-          <label><input id="tgEnabled" type="checkbox" /> Aktifkan Telegram — Bot Token</label>
+          <label>SMTP Host &amp; Port</label>
+          <div style="display:flex;gap:6px">
+            <input id="smtpHost" type="text" placeholder="smtp.gmail.com / smtp.office365.com" />
+            <input id="smtpPort" type="number" value="587" style="max-width:88px" />
+          </div>
+        </div>
+        <div class="field">
+          <label>Email Pengirim (Username Akun Email Anda)</label>
+          <input id="smtpUser" type="email" placeholder="emailanda@gmail.com" />
+        </div>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label>Password / App Password SMTP (Gmail: pakai App Password 16 huruf)</label>
+          <input id="smtpPass" type="password" placeholder="Masukkan App Password SMTP" />
+        </div>
+        <div class="field">
+          <label>Nama &amp; Alamat Pengirim (From Header)</label>
+          <input id="smtpFrom" type="text" placeholder="IT NOC <emailanda@gmail.com>" />
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:12px">
+        <label>Email Tujuan Default (dipakai jika host belum diisi Email User/PIC di kartu host)</label>
+        <input id="smtpTo" type="email" placeholder="noc-team@company.id" />
+      </div>
+
+      <hr style="border:none;border-top:1px solid var(--border-soft);margin:12px 0" />
+
+      <div style="margin-bottom:8px">
+        <label class="chk-row"><input id="waEnabled" type="checkbox" /> WhatsApp Gateway Webhook</label>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label>Webhook URL</label>
+          <input id="waUrl" type="text" placeholder="https://api.wa-gateway.local/send" />
+        </div>
+        <div class="field">
+          <label>Bearer Token / API Key (opsional)</label>
+          <input id="waToken" type="password" placeholder="Token gateway WA (jika ada)" />
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:12px">
+        <label>Nomor / Grup WA Tujuan Default (format 628...)</label>
+        <input id="waTarget" type="text" placeholder="628123456789" />
+      </div>
+
+      <hr style="border:none;border-top:1px solid var(--border-soft);margin:12px 0" />
+
+      <div style="margin-bottom:8px">
+        <label class="chk-row"><input id="tgEnabled" type="checkbox" /> Telegram Bot</label>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label>Bot Token</label>
           <input id="tgToken" type="password" placeholder="123456:ABC-DEF..." />
         </div>
         <div class="field">
@@ -480,50 +564,46 @@
           <input id="tgChat" type="text" placeholder="-100123456789" />
         </div>
       </div>
-      <h4 style="font-size:13px;margin-bottom:8px">SMTP Email</h4>
-      <div class="form-grid">
-        <div class="field">
-          <label><input id="smtpEnabled" type="checkbox" /> Aktifkan SMTP — Host &amp; Port</label>
-          <div style="display:flex;gap:6px">
-            <input id="smtpHost" type="text" placeholder="smtp.gmail.com" />
-            <input id="smtpPort" type="number" value="587" style="max-width:90px" />
-          </div>
-        </div>
-        <div class="field">
-          <label>Email Tujuan Default</label>
-          <input id="smtpTo" type="email" placeholder="noc-team@company.id" />
-        </div>
-      </div>
-      <h4 style="font-size:13px;margin-bottom:8px">WhatsApp Webhook</h4>
-      <div class="form-grid">
-        <div class="field">
-          <label><input id="waEnabled" type="checkbox" /> Aktifkan WA — Webhook URL</label>
-          <input id="waUrl" type="text" placeholder="https://api.wa-gateway.local/send" />
-        </div>
-        <div class="field">
-          <label>Nomor / Grup Tujuan Default</label>
-          <input id="waTarget" type="text" placeholder="628123456789" />
-        </div>
-      </div>
+
       <div id="stFeedback" style="font-size:12.5px;margin:10px 0"></div>
-      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
-        <div style="display:flex;gap:6px">
-          <button class="btn" onclick="sendTestNotify('TELEGRAM')">Tes Telegram</button>
+      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button class="btn" onclick="sendTestNotify('EMAIL')">Tes Email</button>
           <button class="btn" onclick="sendTestNotify('WHATSAPP')">Tes WA</button>
+          <button class="btn" onclick="sendTestNotify('TELEGRAM')">Tes Telegram</button>
         </div>
         <button class="btn btn-primary" onclick="saveSettings()">Simpan Pengaturan</button>
       </div>
+
+      <details>
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-sub)">Riwayat Log Pengiriman Notifikasi (<span id="stLogCount">0</span>)</summary>
+        <div id="stLogBox" class="log-box"></div>
+      </details>
     </div>
   </div>
 
   <script>
     let SNAP = null;
+    let CONTACTS = {};
     let FILTER = 'all';
     let ALERT_FILTER = 'active';
     let VIEW = 'hosts';
     let POLL_SEC = 10;
     let pollTimer = null;
+
+    async function fetchContacts() {
+      try {
+        const r = await fetch('/api/notifications/settings');
+        const s = await r.json();
+        CONTACTS = s.contacts || {};
+      } catch (_) {}
+    }
+
+    function normalizeWaPhone(raw) {
+      let digits = String(raw || '').replace(/[^0-9]/g, '');
+      if (digits.startsWith('0')) digits = '62' + digits.slice(1);
+      return digits;
+    }
 
     function esc(s) {
       return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -804,6 +884,14 @@
       const diskTxt = h.diskHealthPercent != null ? h.diskHealthPercent.toFixed(0) + '%' : '-';
       const rttTxt = fmtRtt(h.latencyMs);
 
+      const cProf = CONTACTS[h.name];
+      const picLabel = cProf && (cProf.pic?.name || cProf.pic?.email || cProf.pic?.whatsappNumber)
+        ? (cProf.pic.name || cProf.pic.email || cProf.pic.whatsappNumber)
+        : '';
+      const picTitle = cProf
+        ? ('PIC: ' + (cProf.pic?.name || '-') + ' | Email: ' + (cProf.pic?.email || '-') + ' | WA: ' + (cProf.pic?.whatsappNumber || '-'))
+        : h.folder;
+
       return `<article class="host-card ${cardCls}" onclick="openHostDetail('${esc(h.name)}')">
         <div class="hc-top">
           <div class="hc-name" title="${esc(h.name)} (${esc(h.alias)})">${esc(h.name)}</div>
@@ -831,7 +919,7 @@
           </div>
         </div>
         <div class="hc-foot">
-          <span class="hc-folder mono" title="${esc(h.folder)}">${esc(h.folder)}</span>
+          <span class="hc-folder mono" title="${esc(picTitle)}">${picLabel ? '&#9993; ' + esc(picLabel) : esc(h.folder)}</span>
           <div class="svc-pills mono">
             <span class="pill badge-ok">${h.servicesOk} OK</span>
             ${effWarn > 0 ? `<span class="pill badge-warn">${effWarn} W</span>` : ''}
@@ -905,10 +993,156 @@
       openHostDetail(hostName);
     }
 
-    function openHostDetail(hostName) {
+    function readHostContactForm(hostName) {
+      return {
+        hostName,
+        deviceType: '__keep__',
+        pic: {
+          name: (document.getElementById('hmPicName')?.value || '').trim(),
+          email: (document.getElementById('hmPicEmail')?.value || '').trim(),
+          whatsappNumber: (document.getElementById('hmPicWa')?.value || '').trim(),
+          telegramChatId: (document.getElementById('hmPicTg')?.value || '').trim()
+        },
+        itOps: {
+          name: (document.getElementById('hmOpsName')?.value || '').trim(),
+          email: (document.getElementById('hmOpsEmail')?.value || '').trim(),
+          whatsappNumber: (document.getElementById('hmOpsWa')?.value || '').trim(),
+          telegramChatId: (document.getElementById('hmOpsTg')?.value || '').trim()
+        },
+        supervisor: {
+          name: (document.getElementById('hmSupName')?.value || '').trim(),
+          email: (document.getElementById('hmSupEmail')?.value || '').trim(),
+          whatsappNumber: (document.getElementById('hmSupWa')?.value || '').trim(),
+          telegramChatId: (document.getElementById('hmSupTg')?.value || '').trim()
+        }
+      };
+    }
+
+    async function saveHostContact(hostName, silent) {
+      const fb = document.getElementById('hmContactFb');
+      if (!silent && fb) {
+        fb.style.color = 'var(--text-sub)';
+        fb.textContent = 'Menyimpan kontak user host...';
+      }
+      const payload = readHostContactForm(hostName);
+      try {
+        const r = await fetch('/api/notifications/contacts', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload)
+        });
+        const d = await r.json();
+        if (d.ok) {
+          await fetchContacts();
+          renderAll();
+          if (!silent && fb) {
+            fb.style.color = 'var(--ok)';
+            fb.textContent = 'Kontak Email & WhatsApp untuk ' + hostName + ' berhasil disimpan!';
+          }
+          return true;
+        } else {
+          if (fb) {
+            fb.style.color = 'var(--crit)';
+            fb.textContent = 'Gagal menyimpan kontak: ' + (d.error || ('HTTP ' + r.status));
+          }
+          return false;
+        }
+      } catch (e) {
+        if (fb) {
+          fb.style.color = 'var(--crit)';
+          fb.textContent = 'Error jaringan: ' + e.message;
+        }
+        return false;
+      }
+    }
+
+    async function sendHostAlertNow(hostName) {
+      const fb = document.getElementById('hmContactFb');
+      const saved = await saveHostContact(hostName, true);
+      if (!saved) return;
+      fb.style.color = 'var(--text-sub)';
+      fb.textContent = 'Mengirim notifikasi dari server ke kontak ' + hostName + '...';
+      try {
+        const r = await fetch('/api/notifications/send-host', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ hostName, includeSupervisor: false })
+        });
+        const d = await r.json();
+        fb.style.color = d.ok ? 'var(--ok)' : 'var(--crit)';
+        fb.textContent = d.ok ? ('Berhasil: ' + d.message) : ('Gagal: ' + (d.error || ('HTTP ' + r.status)));
+      } catch (e) {
+        fb.style.color = 'var(--crit)';
+        fb.textContent = 'Gagal mengirim alert: ' + e.message;
+      }
+    }
+
+    function buildHostMessageText(hostName) {
+      const h = SNAP?.hosts.find(x => x.name === hostName);
+      const svcs = (SNAP?.services || []).filter(s => s.hostName === hostName && s.state !== 'OK');
+      const picName = (document.getElementById('hmPicName')?.value || '').trim();
+      const lines = [
+        'Halo' + (picName ? ' ' + picName : '') + ',',
+        'Informasi status monitoring perangkat Anda dari Checkmk NOC:',
+        '- Host: ' + hostName + (h ? ' (' + h.address + ')' : ''),
+        '- Status: ' + (h ? h.state : '-'),
+        ''
+      ];
+      if (svcs.length) {
+        lines.push('Service yang perlu perhatian:');
+        svcs.slice(0, 12).forEach(s => lines.push('- [' + s.state + '] ' + s.description + ': ' + s.output));
+      } else {
+        lines.push('Seluruh service saat ini terpantau normal.');
+      }
+      lines.push('', 'Terima kasih,', 'IT Support / NOC');
+      return lines.join('\n');
+    }
+
+    function openLaptopMail(hostName) {
+      const email = (document.getElementById('hmPicEmail')?.value || '').trim();
+      const fb = document.getElementById('hmContactFb');
+      if (!email) {
+        fb.style.color = 'var(--warn)';
+        fb.textContent = 'Isi terlebih dahulu alamat Email User / PIC host ini.';
+        return;
+      }
+      const ccList = [
+        (document.getElementById('hmOpsEmail')?.value || '').trim(),
+        (document.getElementById('hmSupEmail')?.value || '').trim()
+      ].filter(Boolean).join(',');
+      const subj = '[NOC Alert] Status Perangkat ' + hostName;
+      const body = buildHostMessageText(hostName);
+      const url = 'mailto:' + encodeURIComponent(email)
+        + '?subject=' + encodeURIComponent(subj)
+        + (ccList ? '&cc=' + encodeURIComponent(ccList) : '')
+        + '&body=' + encodeURIComponent(body);
+      window.location.href = url;
+    }
+
+    function openLaptopWa(hostName) {
+      const rawWa = (document.getElementById('hmPicWa')?.value || '').trim();
+      const fb = document.getElementById('hmContactFb');
+      const phone = normalizeWaPhone(rawWa);
+      if (!phone) {
+        fb.style.color = 'var(--warn)';
+        fb.textContent = 'Isi terlebih dahulu No. WhatsApp User / PIC (contoh: 0812... atau 62812...).';
+        return;
+      }
+      const text = buildHostMessageText(hostName);
+      window.open('https://wa.me/' + phone + '?text=' + encodeURIComponent(text), '_blank', 'noopener');
+    }
+
+    async function openHostDetail(hostName) {
       if (!SNAP) return;
       const h = SNAP.hosts.find(x => x.name === hostName);
       if (!h) return;
+      if (!CONTACTS[hostName]) await fetchContacts();
+      const prof = CONTACTS[hostName] || {};
+      const pic = prof.pic || {};
+      const ops = prof.itOps || {};
+      const sup = prof.supervisor || {};
+      const hasExtra = !!(ops.name || ops.email || ops.whatsappNumber || sup.name || sup.email || sup.whatsappNumber);
+
       const catDesc = h.deviceCategory === 'INFRA'
         ? 'Jaringan / Infrastruktur 24x7 (Dihitung Kritis jika Down)'
         : 'Client Endpoint PC/Laptop/PDA (Tidak Kritis jika Mati)';
@@ -926,6 +1160,44 @@
         <div class="stat-chip"><div class="k">${esc(h.diskTypeLabel || 'SSD/HDD')} Health</div><div class="v mono">${h.diskHealthPercent != null ? h.diskHealthPercent.toFixed(0) + '%' : '-'}</div></div>
         <div class="stat-chip"><div class="k">Ping RTT</div><div class="v mono">${h.latencyMs != null ? h.latencyMs.toFixed(1) + ' ms' : '-'}</div></div>
       `;
+
+      document.getElementById('hmContactBox').innerHTML = `
+        <h4>
+          <span>&#9993; Kontak User / PIC &amp; Tujuan Notifikasi Host Ini</span>
+          <span style="font-size:11px;font-weight:500;color:var(--text-muted)">Otomatis dipakai SMTP Server &amp; Tombol Kirim Laptop</span>
+        </h4>
+        <div class="form-grid-4">
+          <div class="field"><label>Nama User / PIC</label><input id="hmPicName" type="text" placeholder="Nama pemakai PC" value="${esc(pic.name || '')}" /></div>
+          <div class="field"><label>Email User / PIC</label><input id="hmPicEmail" type="email" placeholder="user@company.id" value="${esc(pic.email || '')}" /></div>
+          <div class="field"><label>No. WhatsApp (628...)</label><input id="hmPicWa" type="text" placeholder="628123456789" value="${esc(pic.whatsappNumber || '')}" /></div>
+          <div class="field"><label>Telegram Chat ID (ops.)</label><input id="hmPicTg" type="text" placeholder="123456789" value="${esc(pic.telegramChatId || '')}" /></div>
+        </div>
+        <details ${hasExtra ? 'open' : ''} style="margin:6px 0 8px">
+          <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:var(--text-sub);margin-bottom:6px">Kontak IT Ops &amp; Atasan / Eskalasi (Opsional)</summary>
+          <div class="form-grid-4">
+            <div class="field"><label>Nama IT Ops</label><input id="hmOpsName" type="text" placeholder="IT Support" value="${esc(ops.name || '')}" /></div>
+            <div class="field"><label>Email IT Ops</label><input id="hmOpsEmail" type="email" placeholder="it@company.id" value="${esc(ops.email || '')}" /></div>
+            <div class="field"><label>No. WA IT Ops</label><input id="hmOpsWa" type="text" placeholder="628..." value="${esc(ops.whatsappNumber || '')}" /></div>
+            <div class="field"><label>Telegram IT Ops</label><input id="hmOpsTg" type="text" placeholder="Chat ID" value="${esc(ops.telegramChatId || '')}" /></div>
+          </div>
+          <div class="form-grid-4">
+            <div class="field"><label>Nama Atasan</label><input id="hmSupName" type="text" placeholder="Supervisor / Manager" value="${esc(sup.name || '')}" /></div>
+            <div class="field"><label>Email Atasan</label><input id="hmSupEmail" type="email" placeholder="spv@company.id" value="${esc(sup.email || '')}" /></div>
+            <div class="field"><label>No. WA Atasan</label><input id="hmSupWa" type="text" placeholder="628..." value="${esc(sup.whatsappNumber || '')}" /></div>
+            <div class="field"><label>Telegram Atasan</label><input id="hmSupTg" type="text" placeholder="Chat ID" value="${esc(sup.telegramChatId || '')}" /></div>
+          </div>
+        </details>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-primary" style="padding:5px 10px;font-size:11.5px" onclick="saveHostContact('${esc(h.name)}', false)">&#128190; Simpan Kontak</button>
+            <button class="btn" style="padding:5px 10px;font-size:11.5px" onclick="sendHostAlertNow('${esc(h.name)}')" title="Kirim otomatis lewat SMTP/WA Server ke kontak di atas">&#128232; Kirim via Server</button>
+            <button class="btn" style="padding:5px 10px;font-size:11.5px" onclick="openLaptopMail('${esc(h.name)}')" title="Buka aplikasi Email (Outlook/Mail/Gmail) di laptop Anda langsung ke Email User ini">&#9993; Email via Laptop</button>
+            <button class="btn" style="padding:5px 10px;font-size:11.5px" onclick="openLaptopWa('${esc(h.name)}')" title="Buka WhatsApp Web / Desktop di laptop Anda langsung ke No. WA User ini">&#128172; WA via Laptop</button>
+          </div>
+          <span id="hmContactFb" style="font-size:11.5px"></span>
+        </div>
+      `;
+
       const svcs = SNAP.services.filter(s => s.hostName === hostName).sort((a, b) => {
         const r = { CRIT: 0, WARN: 1, UNKNOWN: 2, OK: 3 };
         return (r[a.state] ?? 4) - (r[b.state] ?? 4);
@@ -1008,19 +1280,46 @@
     async function openSettingsModal() {
       const r = await fetch('/api/notifications/settings');
       const s = await r.json();
+      CONTACTS = s.contacts || {};
       document.getElementById('stAutoDispatch').checked = !!s.alertRules?.autoDispatchEnabled;
+      document.getElementById('stNotifyCrit').checked = s.alertRules?.notifyUpCritical !== false;
+      document.getElementById('stNotifyWarn').checked = !!s.alertRules?.notifyUpWarning;
+      document.getElementById('stNotifyDown').checked = s.alertRules?.notifyHostDown !== false;
       document.getElementById('stCooldown').value = s.alertRules?.cooldownMinutes ?? 15;
       document.getElementById('stEscalate').value = s.alertRules?.escalateToSupervisorAfterMin ?? 15;
+
+      document.getElementById('smtpEnabled').checked = !!s.smtp?.enabled;
+      document.getElementById('smtpStarttls').checked = s.smtp?.starttls !== false;
+      document.getElementById('smtpHost').value = s.smtp?.host || '';
+      document.getElementById('smtpPort').value = s.smtp?.port || 587;
+      document.getElementById('smtpUser').value = s.smtp?.username || '';
+      document.getElementById('smtpPass').value = s.smtp?.hasPassword ? '••••••••' : '';
+      document.getElementById('smtpFrom').value = s.smtp?.fromHeader || '';
+      document.getElementById('smtpTo').value = s.smtp?.defaultTo || '';
+
+      document.getElementById('waEnabled').checked = !!s.whatsapp?.enabled;
+      document.getElementById('waUrl').value = s.whatsapp?.webhookUrl || '';
+      document.getElementById('waToken').value = s.whatsapp?.hasBearerToken ? '••••••••' : '';
+      document.getElementById('waTarget').value = s.whatsapp?.defaultTarget || '';
+
       document.getElementById('tgEnabled').checked = !!s.telegram?.enabled;
       document.getElementById('tgToken').value = s.telegram?.hasBotToken ? '••••••••' : '';
       document.getElementById('tgChat').value = s.telegram?.defaultChatId || '';
-      document.getElementById('smtpEnabled').checked = !!s.smtp?.enabled;
-      document.getElementById('smtpHost').value = s.smtp?.host || '';
-      document.getElementById('smtpPort').value = s.smtp?.port || 587;
-      document.getElementById('smtpTo').value = s.smtp?.defaultTo || '';
-      document.getElementById('waEnabled').checked = !!s.whatsapp?.enabled;
-      document.getElementById('waUrl').value = s.whatsapp?.webhookUrl || '';
-      document.getElementById('waTarget').value = s.whatsapp?.defaultTarget || '';
+
+      const logs = s.logs || [];
+      document.getElementById('stLogCount').textContent = logs.length;
+      document.getElementById('stLogBox').innerHTML = logs.slice(0, 20).map(l => {
+        const ok = l.status === 'OK';
+        return `<div class="log-item">
+          <div>
+            <span class="badge ${ok ? 'badge-ok' : 'badge-crit'}" style="padding:1px 6px;font-size:10px">${esc(l.channel)} ${esc(l.status)}</span>
+            <strong>${esc(l.hostName)}</strong> &rarr; <span class="mono">${esc(l.recipient)}</span> (${esc(l.role)})
+            ${l.error ? `<div style="color:var(--crit);font-size:11px;margin-top:2px">${esc(l.error)}</div>` : ''}
+          </div>
+          <span class="mono" style="color:var(--text-muted);font-size:10.5px;white-space:nowrap">${esc((l.timestamp || '').slice(0, 19).replace('T', ' '))}</span>
+        </div>`;
+      }).join('') || '<div style="color:var(--text-muted)">Belum ada riwayat pengiriman notifikasi.</div>';
+
       document.getElementById('stFeedback').textContent = '';
       document.getElementById('settingsModal').classList.add('open');
     }
@@ -1029,6 +1328,9 @@
       const payload = {
         alertRules: {
           autoDispatchEnabled: document.getElementById('stAutoDispatch').checked,
+          notifyUpCritical: document.getElementById('stNotifyCrit').checked,
+          notifyUpWarning: document.getElementById('stNotifyWarn').checked,
+          notifyHostDown: document.getElementById('stNotifyDown').checked,
           cooldownMinutes: Number(document.getElementById('stCooldown').value || 15),
           escalateToSupervisorAfterMin: Number(document.getElementById('stEscalate').value || 15)
         },
@@ -1039,13 +1341,18 @@
         },
         smtp: {
           enabled: document.getElementById('smtpEnabled').checked,
+          starttls: document.getElementById('smtpStarttls').checked,
           host: document.getElementById('smtpHost').value,
           port: Number(document.getElementById('smtpPort').value || 587),
+          username: document.getElementById('smtpUser').value,
+          password: document.getElementById('smtpPass').value,
+          fromHeader: document.getElementById('smtpFrom').value,
           defaultTo: document.getElementById('smtpTo').value
         },
         whatsapp: {
           enabled: document.getElementById('waEnabled').checked,
           webhookUrl: document.getElementById('waUrl').value,
+          bearerToken: document.getElementById('waToken').value,
           defaultTarget: document.getElementById('waTarget').value
         }
       };
@@ -1082,7 +1389,7 @@
     setInterval(() => {
       document.getElementById('clockLabel').textContent = new Date().toLocaleTimeString('id-ID', { hour12: false });
     }, 1000);
-    fetchOverview(false);
+    fetchContacts().then(() => fetchOverview(false));
     setPoll(10);
   </script>
 </body>

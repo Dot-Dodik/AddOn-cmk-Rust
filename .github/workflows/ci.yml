@@ -9,7 +9,16 @@ jobs:
   check-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-1 & SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          AUTH=$(printf "x-access-token:%s" "$GH_TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic ${AUTH}" clone --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" .
+          if [ -n "${GITHUB_SHA}" ]; then
+            git -c http.extraheader="AUTHORIZATION: basic ${AUTH}" fetch --depth 1 origin "${GITHUB_SHA}" || true
+            git checkout "${GITHUB_SHA}" || true
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl

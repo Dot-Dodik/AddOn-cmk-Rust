@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::upper_case_acronyms)]
 pub enum HostState {
     UP,
     DOWN,
@@ -9,6 +10,7 @@ pub enum HostState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::upper_case_acronyms)]
 pub enum ServiceState {
     OK,
     WARN,
@@ -91,7 +93,7 @@ pub struct CmkService {
 #[serde(rename_all = "camelCase")]
 pub struct AlertItem {
     pub id: String,
-    pub kind: String, // "HOST" | "SERVICE"
+    pub kind: String,     // "HOST" | "SERVICE"
     pub severity: String, // "DOWN" | "CRITICAL" | "WARNING"
     pub host_name: String,
     pub host_address: String,
@@ -140,7 +142,7 @@ pub struct FleetSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionInfo {
-    pub mode: String, // "live" | "mock"
+    pub mode: String,            // "live" | "mock"
     pub configured_mode: String, // "auto" | "live" | "mock"
     pub base_url: String,
     pub site: String,

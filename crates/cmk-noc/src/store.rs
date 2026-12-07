@@ -1,7 +1,9 @@
 use crate::types::{HostContactProfile, NocSettings, NotificationLogEntry};
+use chrono::Utc;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
+use tracing::error;
 
 const MAX_LOGS: usize = 200;
 
@@ -28,9 +30,36 @@ impl SettingsStore {
     }
 
     async fn load_unlocked(&self) -> NocSettings {
-        match tokio::fs::read_to_string(self.settings_path()).await {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => NocSettings::default(),
+        let path = self.settings_path();
+        let raw = match tokio::fs::read_to_string(&path).await {
+            Ok(s) => s,
+            Err(_) => return NocSettings::default(),
+        };
+        match serde_json::from_str::<NocSettings>(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let ts = Utc::now().format("%Y%m%d_%H%M%S");
+                let backup_path = self
+                    .data_dir
+                    .join(format!("noc-settings.corrupt.{ts}.json"));
+                error!(
+                    error = %err,
+                    source = %path.display(),
+                    backup = %backup_path.display(),
+                    "File noc-settings.json korup; membuat cadangan sebelum menggunakan konfigurasi default"
+                );
+                let _ = tokio::fs::write(&backup_path, raw.as_bytes()).await;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = tokio::fs::set_permissions(
+                        &backup_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    )
+                    .await;
+                }
+                NocSettings::default()
+            }
         }
     }
 
@@ -45,6 +74,13 @@ impl SettingsStore {
         tokio::fs::write(&tmp_path, serialized)
             .await
             .map_err(|e| format!("Gagal menulis file sementara: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                .await
+                .map_err(|e| format!("Gagal menyetel izin file 0600: {e}"))?;
+        }
         tokio::fs::rename(&tmp_path, &final_path)
             .await
             .map_err(|e| format!("Gagal menyimpan pengaturan: {e}"))?;
@@ -143,7 +179,10 @@ impl SettingsStore {
             if let Some(n) = rules.get("cooldownMinutes").and_then(|v| v.as_u64()) {
                 cur.alert_rules.cooldown_minutes = n.max(1);
             }
-            if let Some(n) = rules.get("escalateToSupervisorAfterMin").and_then(|v| v.as_u64()) {
+            if let Some(n) = rules
+                .get("escalateToSupervisorAfterMin")
+                .and_then(|v| v.as_u64())
+            {
                 cur.alert_rules.escalate_to_supervisor_after_min = n;
             }
             if let Some(b) = rules.get("notifyUpCritical").and_then(|v| v.as_bool()) {
@@ -173,7 +212,10 @@ impl SettingsStore {
             if let Some(arr) = rules.get("userScheduleTimes").and_then(|v| v.as_array()) {
                 cur.alert_rules.user_schedule_times = sanitize_time_list(arr);
             }
-            if let Some(arr) = rules.get("supervisorScheduleTimes").and_then(|v| v.as_array()) {
+            if let Some(arr) = rules
+                .get("supervisorScheduleTimes")
+                .and_then(|v| v.as_array())
+            {
                 cur.alert_rules.supervisor_schedule_times = sanitize_time_list(arr);
             }
             if let Some(sig) = rules.get("signatureTitle").and_then(|v| v.as_str()) {
@@ -198,9 +240,15 @@ impl SettingsStore {
                 profile.device_type = prev.device_type.clone();
             } else {
                 let is_blank = |c: &crate::types::ContactPerson| {
-                    c.name.is_empty() && c.email.is_empty() && c.telegram_chat_id.is_empty() && c.whatsapp_number.is_empty()
+                    c.name.is_empty()
+                        && c.email.is_empty()
+                        && c.telegram_chat_id.is_empty()
+                        && c.whatsapp_number.is_empty()
                 };
-                if is_blank(&profile.pic) && is_blank(&profile.it_ops) && is_blank(&profile.supervisor) {
+                if is_blank(&profile.pic)
+                    && is_blank(&profile.it_ops)
+                    && is_blank(&profile.supervisor)
+                {
                     profile.pic = prev.pic.clone();
                     profile.it_ops = prev.it_ops.clone();
                     profile.supervisor = prev.supervisor.clone();
@@ -284,4 +332,34 @@ fn to_public_json(s: &NocSettings) -> Value {
         "contacts": s.contacts,
         "logs": s.logs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn backs_up_corrupt_settings_json_instead_of_silent_reset() {
+        let dir = std::env::temp_dir().join(format!("cmk_noc_store_test_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("noc-settings.json"), "{corrupt-json!!")
+            .await
+            .unwrap();
+
+        let store = SettingsStore::new(&dir);
+        let loaded = store.load_raw().await;
+        assert!(!loaded.smtp.enabled);
+
+        let mut backups = Vec::new();
+        let mut rd = tokio::fs::read_dir(&dir).await.unwrap();
+        while let Some(ent) = rd.next_entry().await.unwrap() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.starts_with("noc-settings.corrupt.") && name.ends_with(".json") {
+                backups.push(name);
+            }
+        }
+        assert_eq!(backups.len(), 1);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
 }

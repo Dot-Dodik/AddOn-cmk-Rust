@@ -322,6 +322,7 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_rrd_matrix(
     rrdtool_bin: &str,
     perfdata_dir: &Path,
@@ -353,9 +354,7 @@ pub fn build_rrd_matrix(
                 run_rrdtool_fetch(rrdtool_bin, &rrd_path, "MAX", step, start_ts, end_ts);
 
             let kind = classify_metric(&display_name, &label, &unit).to_string();
-            let raw_max_abs = avg_rows
-                .values()
-                .fold(0.0f64, |acc, &x| acc.max(x.abs()));
+            let raw_max_abs = avg_rows.values().fold(0.0f64, |acc, &x| acc.max(x.abs()));
 
             let scale = if kind == "latency"
                 && (unit.eq_ignore_ascii_case("s")
@@ -364,13 +363,11 @@ pub fn build_rrd_matrix(
             {
                 unit = "ms".to_string();
                 1000.0
-            } else if kind == "loss" && unit.trim().is_empty() {
-                unit = "%".to_string();
-                1.0
             } else if unit.trim().is_empty()
-                && raw_max_abs <= 105.0
-                && (display_name.to_ascii_lowercase().contains("percent")
-                    || display_name.to_ascii_lowercase().contains("util"))
+                && (kind == "loss"
+                    || (raw_max_abs <= 105.0
+                        && (display_name.to_ascii_lowercase().contains("percent")
+                            || display_name.to_ascii_lowercase().contains("util"))))
             {
                 unit = "%".to_string();
                 1.0
@@ -386,10 +383,7 @@ pub fn build_rrd_matrix(
 
             for (&ts, &raw_v) in &avg_rows {
                 let v = round3(raw_v * scale);
-                let peak = max_rows
-                    .get(&ts)
-                    .map(|&pv| round3(pv * scale))
-                    .unwrap_or(v);
+                let peak = max_rows.get(&ts).map(|&pv| round3(pv * scale)).unwrap_or(v);
 
                 pts.insert(ts, v);
                 all_ts.insert(ts);
@@ -437,7 +431,11 @@ pub fn build_rrd_matrix(
         }
     }
 
-    loss_events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.host.cmp(&b.host)));
+    loss_events.sort_by(|a, b| {
+        a.timestamp
+            .cmp(&b.timestamp)
+            .then_with(|| a.host.cmp(&b.host))
+    });
     RrdMatrixResult {
         timestamps: all_ts.into_iter().collect(),
         series: series_list,

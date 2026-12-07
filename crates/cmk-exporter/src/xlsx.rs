@@ -277,13 +277,19 @@ pub fn build_xlsx_bytes(
         drawing_xml.push_str("\n</xdr:wsDr>");
         drawing_rels.push_str("\n</Relationships>");
 
-        files.push((format!("xl/worksheets/sheet{snum}.xml"), chart_ws_xml.into_bytes()));
+        files.push((
+            format!("xl/worksheets/sheet{snum}.xml"),
+            chart_ws_xml.into_bytes(),
+        ));
         files.push((
             format!("xl/worksheets/_rels/sheet{snum}.xml.rels"),
             chart_ws_rels.as_bytes().to_vec(),
         ));
         files.push(("xl/drawings/drawing1.xml".into(), drawing_xml.into_bytes()));
-        files.push(("xl/drawings/_rels/drawing1.xml.rels".into(), drawing_rels.into_bytes()));
+        files.push((
+            "xl/drawings/_rels/drawing1.xml.rels".into(),
+            drawing_rels.into_bytes(),
+        ));
     }
 
     pack_zip_store(&files)
@@ -516,7 +522,10 @@ mod tests {
         let ws = Worksheet {
             name: "Data Grafik RRD".into(),
             rows: vec![
-                vec![CellVal::Text("Waktu".into()), CellVal::Text("Ping RTA (ms)".into())],
+                vec![
+                    CellVal::Text("Waktu".into()),
+                    CellVal::Text("Ping RTA (ms)".into()),
+                ],
                 vec![CellVal::Text("2026-12-01 10:00".into()), CellVal::Num(1.4)],
                 vec![CellVal::Text("2026-12-01 10:05".into()), CellVal::Empty],
                 vec![CellVal::Text("2026-12-01 10:10".into()), CellVal::Num(2.1)],

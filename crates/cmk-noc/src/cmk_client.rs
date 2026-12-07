@@ -12,10 +12,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 use tracing::warn;
 
 const SNAPSHOT_TTL: Duration = Duration::from_secs(4);
+const MAX_LIVESTATUS_BYTES: usize = 64 * 1024 * 1024;
+const HOSTS_LQL: &str = "GET hosts\nColumns: name alias address state hard_state acknowledged scheduled_downtime_depth plugin_output perf_data last_check last_state_change filename num_services_ok num_services_warn num_services_crit num_services_unknown";
+const SVCS_LQL: &str = "GET services\nColumns: host_name description state hard_state acknowledged scheduled_downtime_depth plugin_output perf_data last_check last_state_change check_command";
 
 pub struct CmkClientManager {
     data_dir: PathBuf,
@@ -104,7 +108,7 @@ impl CmkClientManager {
                 .trim()
                 .to_string(),
             insecure_tls: std::env::var("CMK_INSECURE_TLS")
-                .unwrap_or_else(|_| "true".to_string())
+                .unwrap_or_else(|_| "false".to_string())
                 .eq_ignore_ascii_case("true"),
         }
     }
@@ -159,6 +163,13 @@ impl CmkClientManager {
         tokio::fs::write(&tmp_path, serialized)
             .await
             .map_err(|e| format!("Gagal menulis konfigurasi sementara: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                .await
+                .map_err(|e| format!("Gagal menyetel izin konfigurasi 0600: {e}"))?;
+        }
         tokio::fs::rename(&tmp_path, &final_path)
             .await
             .map_err(|e| format!("Gagal menyimpan konfigurasi: {e}"))?;
@@ -174,7 +185,10 @@ impl CmkClientManager {
 
     pub async fn get_snapshot(&self, force_refresh: bool) -> DashboardSnapshot {
         let cfg = self.get_effective_config().await;
-        let cache_key = format!("{}|{}|{}|{}", cfg.mode, cfg.base_url, cfg.site, cfg.username);
+        let cache_key = format!(
+            "{}|{}|{}|{}",
+            cfg.mode, cfg.base_url, cfg.site, cfg.username
+        );
 
         if !force_refresh {
             let guard = self.cache.read().await;
@@ -200,18 +214,15 @@ impl CmkClientManager {
             }
             Err(err) => {
                 warn!(error = %err, base_url = %cfg.base_url, "Live Checkmk fetch failed");
-                generate_mock_snapshot(
-                    &cfg.mode,
-                    &cfg.base_url,
-                    &cfg.site,
-                    has_secret,
-                    Some(err),
-                )
+                generate_mock_snapshot(&cfg.mode, &cfg.base_url, &cfg.site, has_secret, Some(err))
             }
         }
     }
 
-    pub async fn test_connection(&self, candidate: &RuntimeConnectionConfig) -> Result<DashboardSnapshot, String> {
+    pub async fn test_connection(
+        &self,
+        candidate: &RuntimeConnectionConfig,
+    ) -> Result<DashboardSnapshot, String> {
         let custom_types = self.load_custom_device_types().await;
         let client = self.http_client(candidate.insecure_tls);
         fetch_live_snapshot(client, candidate, &custom_types, true).await
@@ -275,7 +286,9 @@ impl CmkClientManager {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!("Acknowledge ditolak Checkmk (HTTP {status}): {body}"));
+            return Err(format!(
+                "Acknowledge ditolak Checkmk (HTTP {status}): {body}"
+            ));
         }
 
         self.invalidate_cache().await;
@@ -300,7 +313,12 @@ pub fn normalize_base_url(raw: &str) -> String {
         clean.truncate(idx);
     }
     clean = clean.trim_end_matches('/').to_string();
-    for suffix in ["/check_mk/index.py", "/check_mk/login.py", "/check_mk/dashboard.py", "/check_mk"] {
+    for suffix in [
+        "/check_mk/index.py",
+        "/check_mk/login.py",
+        "/check_mk/dashboard.py",
+        "/check_mk",
+    ] {
         if clean.to_ascii_lowercase().ends_with(suffix) {
             let new_len = clean.len() - suffix.len();
             clean.truncate(new_len);
@@ -371,6 +389,18 @@ async fn fetch_live_snapshot(
     // When clicking "Tes Koneksi API" with a secret filled in, verify the REST credentials explicitly
     if validate_secret && !cfg.secret.is_empty() {
         verify_rest_auth(client, cfg).await?;
+    }
+
+    // Optional Direct Livestatus Socket / TCP (when CMK_LIVESTATUS_ADDR is configured)
+    if let Ok(ls_addr) = std::env::var("CMK_LIVESTATUS_ADDR") {
+        let addr = ls_addr.trim();
+        if !addr.is_empty() {
+            let ls_started = Instant::now();
+            if let Ok(snap) = fetch_via_direct_livestatus(addr, cfg, ls_started, custom_types).await
+            {
+                return Ok(snap);
+            }
+        }
     }
 
     // Fast Path (~15-35ms): Direct Rust CGI Livestatus Socket Bridge (`/<site>/cmk_excel?action=api_noc_live`).
@@ -463,12 +493,18 @@ async fn fetch_via_rest_api(
     if !host_res.status().is_success() {
         let code = host_res.status();
         let txt = host_res.text().await.unwrap_or_default();
-        return Err(format!("REST API Host gagal (HTTP {code}): {}", truncate_str(&txt, 220)));
+        return Err(format!(
+            "REST API Host gagal (HTTP {code}): {}",
+            truncate_str(&txt, 220)
+        ));
     }
     if !svc_res.status().is_success() {
         let code = svc_res.status();
         let txt = svc_res.text().await.unwrap_or_default();
-        return Err(format!("REST API Service gagal (HTTP {code}): {}", truncate_str(&txt, 220)));
+        return Err(format!(
+            "REST API Service gagal (HTTP {code}): {}",
+            truncate_str(&txt, 220)
+        ));
     }
 
     let host_json: Value = host_res
@@ -537,10 +573,22 @@ async fn fetch_via_rest_api(
                     .to_string(),
                 last_check: epoch_to_iso(last_check_ts),
                 state_age_seconds: now_epoch.saturating_sub(last_change),
-                services_ok: ext.get("num_services_ok").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                services_warn: ext.get("num_services_warn").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                services_crit: ext.get("num_services_crit").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                services_unknown: ext.get("num_services_unknown").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                services_ok: ext
+                    .get("num_services_ok")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                services_warn: ext
+                    .get("num_services_warn")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                services_crit: ext
+                    .get("num_services_crit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                services_unknown: ext
+                    .get("num_services_unknown")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
                 name,
                 cpu_percent: None,
                 ram_percent: None,
@@ -644,6 +692,106 @@ async fn fetch_via_rest_api(
     })
 }
 
+async fn query_direct_livestatus_json(addr: &str, lql: &str) -> Result<Value, String> {
+    let query = format!(
+        "{}\nOutputFormat: json\nResponseHeader: fixed16\n\n",
+        lql.trim()
+    );
+    let io_timeout = Duration::from_secs(10);
+
+    async fn read_fixed16_body<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+        mut stream: S,
+        query: &[u8],
+    ) -> Result<Value, String> {
+        stream
+            .write_all(query)
+            .await
+            .map_err(|e| format!("Gagal mengirim query Livestatus: {e}"))?;
+        let _ = stream.shutdown().await;
+
+        let mut hdr = [0u8; 16];
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| format!("Gagal membaca header fixed16 Livestatus: {e}"))?;
+        let hdr_str =
+            std::str::from_utf8(&hdr).map_err(|_| "Header Livestatus tidak valid".to_string())?;
+        let status: u16 = hdr_str[0..3]
+            .trim()
+            .parse()
+            .map_err(|_| format!("Status Livestatus tidak valid: {hdr_str}"))?;
+        let len: usize = hdr_str[4..15]
+            .trim()
+            .parse()
+            .map_err(|_| format!("Panjang Livestatus tidak valid: {hdr_str}"))?;
+        if len > MAX_LIVESTATUS_BYTES {
+            return Err(format!(
+                "Respons Livestatus melebihi batas 64 MiB ({len} byte)"
+            ));
+        }
+        let mut body = vec![0u8; len];
+        stream
+            .read_exact(&mut body)
+            .await
+            .map_err(|e| format!("Respons Livestatus terputus: {e}"))?;
+        if status != 200 {
+            return Err(format!("Livestatus error HTTP {status}"));
+        }
+        serde_json::from_slice(&body).map_err(|e| format!("JSON Livestatus tidak valid: {e}"))
+    }
+
+    #[cfg(unix)]
+    if addr.starts_with('/') {
+        let stream = tokio::time::timeout(io_timeout, tokio::net::UnixStream::connect(addr))
+            .await
+            .map_err(|_| "Timeout koneksi Unix socket Livestatus".to_string())?
+            .map_err(|e| format!("Gagal terhubung ke Unix socket Livestatus ({addr}): {e}"))?;
+        return tokio::time::timeout(io_timeout, read_fixed16_body(stream, query.as_bytes()))
+            .await
+            .map_err(|_| "Timeout membaca Unix socket Livestatus".to_string())?;
+    }
+
+    let port: u16 = std::env::var("CMK_LIVESTATUS_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(6557);
+    let target = if addr.contains(':') {
+        addr.to_string()
+    } else {
+        format!("{addr}:{port}")
+    };
+    let stream = tokio::time::timeout(io_timeout, tokio::net::TcpStream::connect(&target))
+        .await
+        .map_err(|_| format!("Timeout koneksi TCP Livestatus ke {target}"))?
+        .map_err(|e| format!("Gagal terhubung ke TCP Livestatus ({target}): {e}"))?;
+    let _ = stream.set_nodelay(true);
+    tokio::time::timeout(io_timeout, read_fixed16_body(stream, query.as_bytes()))
+        .await
+        .map_err(|_| format!("Timeout membaca TCP Livestatus dari {target}"))?
+}
+
+async fn fetch_via_direct_livestatus(
+    addr: &str,
+    cfg: &RuntimeConnectionConfig,
+    started: Instant,
+    custom_types: &HashMap<String, String>,
+) -> Result<DashboardSnapshot, String> {
+    let (h_val, s_val) = tokio::try_join!(
+        query_direct_livestatus_json(addr, HOSTS_LQL),
+        query_direct_livestatus_json(addr, SVCS_LQL)
+    )?;
+    let host_rows = h_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let svc_rows = s_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    Ok(build_snapshot_from_2d_rows(
+        cfg,
+        started,
+        "livestatus",
+        custom_types,
+        host_rows,
+        svc_rows,
+    ))
+}
+
 async fn fetch_via_cgi_bridge(
     client: &Client,
     cfg: &RuntimeConnectionConfig,
@@ -677,108 +825,175 @@ async fn fetch_via_cgi_bridge(
         .await
         .map_err(|e| format!("Respons JSON Bridge tidak valid: {e}"))?;
 
+    let host_rows = payload
+        .get("hosts")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let svc_rows = payload
+        .get("services")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    Ok(build_snapshot_from_2d_rows(
+        cfg,
+        started,
+        "livestatus",
+        custom_types,
+        host_rows,
+        svc_rows,
+    ))
+}
+
+fn build_snapshot_from_2d_rows(
+    cfg: &RuntimeConnectionConfig,
+    started: Instant,
+    source: &str,
+    custom_types: &HashMap<String, String>,
+    host_rows: &[Value],
+    svc_rows: &[Value],
+) -> DashboardSnapshot {
     let now_epoch = Utc::now().timestamp().max(0) as u64;
     let mut hosts = Vec::new();
-    if let Some(rows) = payload.get("hosts").and_then(|v| v.as_array()) {
-        for row in rows {
-            let Some(arr) = row.as_array() else { continue };
-            let name = arr.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let alias = arr.get(1).and_then(|v| v.as_str()).unwrap_or(&name).to_string();
-            let address = arr.get(2).and_then(|v| v.as_str()).unwrap_or("-").to_string();
-            let state = match arr.get(3).and_then(|v| v.as_i64()).unwrap_or(0) {
-                1 => HostState::DOWN,
-                2 => HostState::UNREACH,
-                _ => HostState::UP,
-            };
-            let acknowledged = as_bool_num(arr.get(5));
-            let in_downtime = arr.get(6).and_then(|v| v.as_i64()).unwrap_or(0) > 0;
-            let output = arr.get(7).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let perf_raw = arr.get(8).and_then(|v| v.as_str()).unwrap_or_default();
-            let host_metrics = parse_perf_data(perf_raw);
-            let host_rta = if state == HostState::UP {
-                extract_rtt_ms(&host_metrics, &output)
-            } else {
-                None
-            };
-            let last_check = arr.get(9).and_then(|v| v.as_i64()).unwrap_or(now_epoch as i64);
-            let last_change = arr.get(10).and_then(|v| v.as_u64()).unwrap_or(now_epoch);
-            let folder = clean_folder_path(arr.get(11).and_then(|v| v.as_str()).unwrap_or("/"));
-
-            hosts.push(CmkHost {
-                name,
-                alias,
-                address,
-                folder,
-                state,
-                acknowledged,
-                in_downtime,
-                output,
-                last_check: epoch_to_iso(last_check),
-                state_age_seconds: now_epoch.saturating_sub(last_change),
-                services_ok: arr.get(12).and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                services_warn: arr.get(13).and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                services_crit: arr.get(14).and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                services_unknown: arr.get(15).and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                cpu_percent: None,
-                ram_percent: None,
-                disk_health_percent: None,
-                disk_type_label: None,
-                latency_ms: host_rta,
-                device_category: "ENDPOINT".to_string(),
-                down_hw_crit: 0,
-                down_hw_warn: 0,
-            });
+    for row in host_rows {
+        let Some(arr) = row.as_array() else { continue };
+        let name = arr
+            .first()
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if name.is_empty() {
+            continue;
         }
+        let alias = arr
+            .get(1)
+            .and_then(|v| v.as_str())
+            .unwrap_or(&name)
+            .to_string();
+        let address = arr
+            .get(2)
+            .and_then(|v| v.as_str())
+            .unwrap_or("-")
+            .to_string();
+        let state = match arr.get(3).and_then(|v| v.as_i64()).unwrap_or(0) {
+            1 => HostState::DOWN,
+            2 => HostState::UNREACH,
+            _ => HostState::UP,
+        };
+        let acknowledged = as_bool_num(arr.get(5));
+        let in_downtime = arr.get(6).and_then(|v| v.as_i64()).unwrap_or(0) > 0;
+        let output = arr
+            .get(7)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let perf_raw = arr.get(8).and_then(|v| v.as_str()).unwrap_or_default();
+        let host_metrics = parse_perf_data(perf_raw);
+        let host_rta = if state == HostState::UP {
+            extract_rtt_ms(&host_metrics, &output)
+        } else {
+            None
+        };
+        let last_check = arr
+            .get(9)
+            .and_then(|v| v.as_i64())
+            .unwrap_or(now_epoch as i64);
+        let last_change = arr.get(10).and_then(|v| v.as_u64()).unwrap_or(now_epoch);
+        let folder = clean_folder_path(arr.get(11).and_then(|v| v.as_str()).unwrap_or("/"));
+
+        hosts.push(CmkHost {
+            name,
+            alias,
+            address,
+            folder,
+            state,
+            acknowledged,
+            in_downtime,
+            output,
+            last_check: epoch_to_iso(last_check),
+            state_age_seconds: now_epoch.saturating_sub(last_change),
+            services_ok: arr.get(12).and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            services_warn: arr.get(13).and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            services_crit: arr.get(14).and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            services_unknown: arr.get(15).and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+            cpu_percent: None,
+            ram_percent: None,
+            disk_health_percent: None,
+            disk_type_label: None,
+            latency_ms: host_rta,
+            device_category: "ENDPOINT".to_string(),
+            down_hw_crit: 0,
+            down_hw_warn: 0,
+        });
     }
 
     let mut services = Vec::new();
-    if let Some(rows) = payload.get("services").and_then(|v| v.as_array()) {
-        for row in rows {
-            let Some(arr) = row.as_array() else { continue };
-            let host_name = arr.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let description = arr.get(1).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            if host_name.is_empty() || description.is_empty() {
-                continue;
-            }
-            let state = match arr.get(2).and_then(|v| v.as_i64()).unwrap_or(0) {
-                1 => ServiceState::WARN,
-                2 => ServiceState::CRIT,
-                3 => ServiceState::UNKNOWN,
-                _ => ServiceState::OK,
-            };
-            let acknowledged = as_bool_num(arr.get(4));
-            let in_downtime = arr.get(5).and_then(|v| v.as_i64()).unwrap_or(0) > 0;
-            let output = arr.get(6).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let perf_data = arr.get(7).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let metrics = parse_perf_data(&perf_data);
-            let last_check = arr.get(8).and_then(|v| v.as_i64()).unwrap_or(now_epoch as i64);
-            let last_change = arr.get(9).and_then(|v| v.as_u64()).unwrap_or(now_epoch);
-            let check_command = arr.get(10).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-
-            services.push(CmkService {
-                id: format!("SVC::{host_name}::{description}"),
-                host_name,
-                description,
-                state,
-                acknowledged,
-                in_downtime,
-                output,
-                perf_data,
-                metrics,
-                last_check: epoch_to_iso(last_check),
-                state_age_seconds: now_epoch.saturating_sub(last_change),
-                check_command,
-            });
+    for row in svc_rows {
+        let Some(arr) = row.as_array() else { continue };
+        let host_name = arr
+            .first()
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let description = arr
+            .get(1)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if host_name.is_empty() || description.is_empty() {
+            continue;
         }
+        let state = match arr.get(2).and_then(|v| v.as_i64()).unwrap_or(0) {
+            1 => ServiceState::WARN,
+            2 => ServiceState::CRIT,
+            3 => ServiceState::UNKNOWN,
+            _ => ServiceState::OK,
+        };
+        let acknowledged = as_bool_num(arr.get(4));
+        let in_downtime = arr.get(5).and_then(|v| v.as_i64()).unwrap_or(0) > 0;
+        let output = arr
+            .get(6)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let perf_data = arr
+            .get(7)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let metrics = parse_perf_data(&perf_data);
+        let last_check = arr
+            .get(8)
+            .and_then(|v| v.as_i64())
+            .unwrap_or(now_epoch as i64);
+        let last_change = arr.get(9).and_then(|v| v.as_u64()).unwrap_or(now_epoch);
+        let check_command = arr
+            .get(10)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        services.push(CmkService {
+            id: format!("SVC::{host_name}::{description}"),
+            host_name,
+            description,
+            state,
+            acknowledged,
+            in_downtime,
+            output,
+            perf_data,
+            metrics,
+            last_check: epoch_to_iso(last_check),
+            state_age_seconds: now_epoch.saturating_sub(last_change),
+            check_command,
+        });
     }
 
     enrich_hosts_with_telemetry(&mut hosts, &services, Some(custom_types));
     let (alerts, summary) = build_alerts_and_summary(&hosts, &services);
 
-    Ok(DashboardSnapshot {
+    DashboardSnapshot {
         timestamp: Utc::now().to_rfc3339(),
         connection: ConnectionInfo {
             mode: "live".into(),
@@ -787,7 +1002,7 @@ async fn fetch_via_cgi_bridge(
             site: cfg.site.clone(),
             connected: true,
             latency_ms: started.elapsed().as_millis() as u64,
-            source: Some("livestatus".into()),
+            source: Some(source.into()),
             error: None,
             has_secret: !cfg.secret.is_empty(),
         },
@@ -795,7 +1010,7 @@ async fn fetch_via_cgi_bridge(
         hosts,
         services,
         alerts,
-    })
+    }
 }
 
 fn clean_folder_path(raw: &str) -> String {

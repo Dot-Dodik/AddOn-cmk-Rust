@@ -1,5 +1,7 @@
 use crate::store::SettingsStore;
-use crate::types::{AlertItem, NocSettings, NotificationLogEntry, SmtpConfig, TelegramConfig, WhatsAppConfig};
+use crate::types::{
+    AlertItem, NocSettings, NotificationLogEntry, SmtpConfig, TelegramConfig, WhatsAppConfig,
+};
 use chrono::{FixedOffset, Utc};
 use lettre::message::{header::ContentType, Mailbox, Message};
 use lettre::transport::smtp::authentication::Credentials;
@@ -78,9 +80,15 @@ fn build_plain_body(inc: &IncidentPayload, role: &str, contact_name: &str) -> St
     if let Some(svc) = &inc.service_description {
         lines.push(format!("Service  : {svc}"));
     }
-    lines.push(format!("Durasi   : {}", format_duration(inc.duration_seconds)));
+    lines.push(format!(
+        "Durasi   : {}",
+        format_duration(inc.duration_seconds)
+    ));
     lines.push(format!("Detail   : {}", inc.output));
-    lines.push(format!("Waktu    : {}", Utc::now().format("%Y-%m-%d %H:%M:%S UTC")));
+    lines.push(format!(
+        "Waktu    : {}",
+        Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+    ));
     lines.join("\n")
 }
 
@@ -90,7 +98,11 @@ fn build_telegram_html(inc: &IncidentPayload, role: &str, contact_name: &str) ->
         "WARNING" => "WARNING",
         _ => "HOST DOWN",
     };
-    let prefix = if inc.is_test { "[TEST ALERT] " } else { "[NOC ALERT] " };
+    let prefix = if inc.is_test {
+        "[TEST ALERT] "
+    } else {
+        "[NOC ALERT] "
+    };
     let mut lines = vec![
         format!("<b>{}{}</b>", escape_html(prefix), escape_html(badge)),
         format!(
@@ -166,7 +178,9 @@ pub async fn send_smtp_email(
         AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&cfg.host)
     };
 
-    builder = builder.port(cfg.port).timeout(Some(Duration::from_secs(12)));
+    builder = builder
+        .port(cfg.port)
+        .timeout(Some(Duration::from_secs(12)));
     if !cfg.username.is_empty() {
         builder = builder.credentials(Credentials::new(cfg.username.clone(), cfg.password.clone()));
     }
@@ -191,7 +205,10 @@ pub async fn send_telegram_message(
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let url = format!("https://api.telegram.org/bot{}/sendMessage", cfg.bot_token.trim());
+    let url = format!(
+        "https://api.telegram.org/bot{}/sendMessage",
+        cfg.bot_token.trim()
+    );
     let mut payload = json!({
         "chat_id": chat_id.trim(),
         "text": html_text,
@@ -347,7 +364,16 @@ pub async fn dispatch_incident(
 
         if settings.smtp.enabled && !email.is_empty() {
             let outcome = send_smtp_email(&settings.smtp, &email, &subject, &plain).await;
-            record_attempt(store, &mut results, "EMAIL", role, &inc.host_name, &email, outcome).await;
+            record_attempt(
+                store,
+                &mut results,
+                "EMAIL",
+                role,
+                &inc.host_name,
+                &email,
+                outcome,
+            )
+            .await;
         }
         if settings.telegram.enabled && !tg_chat.is_empty() {
             let outcome = send_telegram_message(&settings.telegram, &tg_chat, &html).await;
@@ -436,16 +462,32 @@ pub async fn dispatch_scheduled_digest(
                         (
                             "Atasan / Supervisor".to_string(),
                             settings.smtp.default_supervisor_to.trim().to_string(),
-                            settings.telegram.default_supervisor_chat_id.trim().to_string(),
-                            settings.whatsapp.default_supervisor_target.trim().to_string(),
+                            settings
+                                .telegram
+                                .default_supervisor_chat_id
+                                .trim()
+                                .to_string(),
+                            settings
+                                .whatsapp
+                                .default_supervisor_target
+                                .trim()
+                                .to_string(),
                         )
                     }
                 } else {
                     (
                         "Atasan / Supervisor".to_string(),
                         settings.smtp.default_supervisor_to.trim().to_string(),
-                        settings.telegram.default_supervisor_chat_id.trim().to_string(),
-                        settings.whatsapp.default_supervisor_target.trim().to_string(),
+                        settings
+                            .telegram
+                            .default_supervisor_chat_id
+                            .trim()
+                            .to_string(),
+                        settings
+                            .whatsapp
+                            .default_supervisor_target
+                            .trim()
+                            .to_string(),
                     )
                 }
             }
@@ -505,7 +547,8 @@ pub async fn dispatch_scheduled_digest(
     }
 
     let offset_sec = settings.alert_rules.timezone_offset_hours * 3600;
-    let tz = FixedOffset::east_opt(offset_sec).unwrap_or_else(|| FixedOffset::east_opt(7 * 3600).unwrap());
+    let tz = FixedOffset::east_opt(offset_sec)
+        .unwrap_or_else(|| FixedOffset::east_opt(7 * 3600).unwrap());
     let local_now = Utc::now().with_timezone(&tz);
     let tz_name = tz_label(settings.alert_rules.timezone_offset_hours);
     let time_display = local_now.format("%d-%m-%Y, %H:%M").to_string();
@@ -533,7 +576,16 @@ pub async fn dispatch_scheduled_digest(
             );
             let outcome = send_smtp_email(&settings.smtp, &email, &subject, &plain).await;
             let host_tag = format!("JADWAL {slot_hm} ({} item)", items.len());
-            record_attempt(store, &mut results, "EMAIL", target_role, &host_tag, &email, outcome).await;
+            record_attempt(
+                store,
+                &mut results,
+                "EMAIL",
+                target_role,
+                &host_tag,
+                &email,
+                outcome,
+            )
+            .await;
         }
     }
 
@@ -550,7 +602,16 @@ pub async fn dispatch_scheduled_digest(
             );
             let outcome = send_whatsapp_webhook(&settings.whatsapp, &wa_num, &plain).await;
             let host_tag = format!("JADWAL {slot_hm} ({} item)", items.len());
-            record_attempt(store, &mut results, "WHATSAPP", target_role, &host_tag, &wa_num, outcome).await;
+            record_attempt(
+                store,
+                &mut results,
+                "WHATSAPP",
+                target_role,
+                &host_tag,
+                &wa_num,
+                outcome,
+            )
+            .await;
         }
     }
 
@@ -567,7 +628,16 @@ pub async fn dispatch_scheduled_digest(
             );
             let outcome = send_telegram_message(&settings.telegram, &tg_chat, &html).await;
             let host_tag = format!("JADWAL {slot_hm} ({} item)", items.len());
-            record_attempt(store, &mut results, "TELEGRAM", target_role, &host_tag, &tg_chat, outcome).await;
+            record_attempt(
+                store,
+                &mut results,
+                "TELEGRAM",
+                target_role,
+                &host_tag,
+                &tg_chat,
+                outcome,
+            )
+            .await;
         }
     }
 
@@ -596,9 +666,7 @@ fn extract_after_ci(text: &str, needle: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let idx = lower.find(&needle.to_ascii_lowercase())?;
     let tail = text[idx + needle.len()..].trim_start();
-    let end = tail
-        .find(|c: char| c == '|' || c == ',' || c == ';' || c == '(' || c == '\n')
-        .unwrap_or(tail.len());
+    let end = tail.find(['|', ',', ';', '(', '\n']).unwrap_or(tail.len());
     let val = tail[..end].trim();
     if val.is_empty() {
         None
@@ -700,7 +768,11 @@ fn humanize_alert(a: &AlertItem) -> HumanAlert {
         let bullet = match health {
             Some(h) => format!(
                 "{icon} Kesehatan baterai tersisa {h} ({})",
-                if is_crit { "kritis / perlu diganti" } else { "mulai menurun / lemah" }
+                if is_crit {
+                    "kritis / perlu diganti"
+                } else {
+                    "mulai menurun / lemah"
+                }
             ),
             None => format!("{icon} Baterai: {clean_out}"),
         };
@@ -717,7 +789,10 @@ fn humanize_alert(a: &AlertItem) -> HumanAlert {
     }
 
     // 3. SSD / HDD / NVMe SMART Health
-    if svc_l.contains("health_storage") || svc_l.contains("storage_health") || svc_l.starts_with("smart") {
+    if svc_l.contains("health_storage")
+        || svc_l.contains("storage_health")
+        || svc_l.starts_with("smart")
+    {
         let health = extract_after_ci(&clean_out, "health:")
             .or_else(|| extract_after_ci(&clean_out, "kesehatan:"))
             .and_then(|v| extract_first_percent(&v).or(Some(to_id_decimal(&v))));
@@ -739,7 +814,10 @@ fn humanize_alert(a: &AlertItem) -> HumanAlert {
 
     // 4. RAM / Memory Usage
     if !svc_l.contains("health_ram")
-        && (svc_l == "info_ram_usage" || svc_l == "memory" || svc_l == "ram" || svc_l.starts_with("memory "))
+        && (svc_l == "info_ram_usage"
+            || svc_l == "memory"
+            || svc_l == "ram"
+            || svc_l.starts_with("memory "))
     {
         let pct = extract_after_ci(&clean_out, "ram:")
             .or_else(|| extract_after_ci(&clean_out, "used:"))
@@ -908,7 +986,12 @@ pub fn build_digest_content(
             host_name,
             summary_tag
         );
-        subject = format!("[Monitoring] {} Temuan pada {} ({})", sorted.len(), host_name, summary_tag);
+        subject = format!(
+            "[Monitoring] {} Temuan pada {} ({})",
+            sorted.len(),
+            host_name,
+            summary_tag
+        );
 
         plain.push(headline.clone());
         plain.push(String::new());
@@ -970,7 +1053,11 @@ pub fn build_digest_content(
             }
             plain.push(format!("📌 {host_name} ({ip})"));
             if shown < 18 {
-                html.push(format!("\n<b>📌 {} ({})</b>", escape_html(host_name), escape_html(ip)));
+                html.push(format!(
+                    "\n<b>📌 {} ({})</b>",
+                    escape_html(host_name),
+                    escape_html(ip)
+                ));
             }
             for a in host_items {
                 if shown >= 45 {
@@ -988,7 +1075,9 @@ pub fn build_digest_content(
         }
         if sorted.len() > shown {
             let rem = sorted.len() - shown;
-            plain.push(format!("... dan {rem} temuan lainnya dapat dilihat di Dashboard NOC."));
+            plain.push(format!(
+                "... dan {rem} temuan lainnya dapat dilihat di Dashboard NOC."
+            ));
             plain.push(String::new());
         }
 
@@ -1008,9 +1097,45 @@ pub fn build_digest_content(
 
     html.push(String::new());
     html.push(format!("<i>{}</i>", escape_html(signature)));
-    html.push(format!("<i>Dikirim otomatis: {} {}</i>", escape_html(timestamp_str), escape_html(tz_name)));
+    html.push(format!(
+        "<i>Dikirim otomatis: {} {}</i>",
+        escape_html(timestamp_str),
+        escape_html(tz_name)
+    ));
 
     (subject, plain.join("\n"), html.join("\n"))
+}
+
+async fn record_attempt(
+    store: &SettingsStore,
+    out: &mut Vec<SendAttemptResult>,
+    channel: &str,
+    role: &str,
+    host_name: &str,
+    recipient: &str,
+    outcome: Result<(), String>,
+) {
+    let (status, error) = match outcome {
+        Ok(()) => ("OK".to_string(), None),
+        Err(e) => ("ERROR".to_string(), Some(e)),
+    };
+    let entry = NotificationLogEntry {
+        timestamp: Utc::now().to_rfc3339(),
+        channel: channel.to_string(),
+        role: role.to_string(),
+        host_name: host_name.to_string(),
+        recipient: recipient.to_string(),
+        status: status.clone(),
+        error: error.clone(),
+    };
+    store.append_log(entry).await;
+    out.push(SendAttemptResult {
+        channel: channel.to_string(),
+        role: role.to_string(),
+        recipient: recipient.to_string(),
+        status,
+        error,
+    });
 }
 
 #[cfg(test)]
@@ -1047,7 +1172,9 @@ mod tests {
         assert!(body.contains("Halo DODIK,"));
         assert!(body.contains("Ruang penyimpanan AGEN-TESTRUN hampir penuh!"));
         assert!(body.contains("🟠 Disk C: terpakai 88% (sisa 27,32 GB dari 231,92 GB)"));
-        assert!(body.contains("👉 Mohon hari ini hapus file yang tidak diperlukan dan kosongkan Recycle Bin."));
+        assert!(body.contains(
+            "👉 Mohon hari ini hapus file yang tidak diperlukan dan kosongkan Recycle Bin."
+        ));
         assert!(body.contains("Dikirim otomatis: 04-12-2026, 10:46 WIB"));
     }
 
@@ -1096,36 +1223,4 @@ mod tests {
         // Critical appears before Warning
         assert!(body.find("🔴").unwrap() < body.find("🟠").unwrap());
     }
-}
-
-async fn record_attempt(
-    store: &SettingsStore,
-    out: &mut Vec<SendAttemptResult>,
-    channel: &str,
-    role: &str,
-    host_name: &str,
-    recipient: &str,
-    outcome: Result<(), String>,
-) {
-    let (status, error) = match outcome {
-        Ok(()) => ("OK".to_string(), None),
-        Err(e) => ("ERROR".to_string(), Some(e)),
-    };
-    let entry = NotificationLogEntry {
-        timestamp: Utc::now().to_rfc3339(),
-        channel: channel.to_string(),
-        role: role.to_string(),
-        host_name: host_name.to_string(),
-        recipient: recipient.to_string(),
-        status: status.clone(),
-        error: error.clone(),
-    };
-    store.append_log(entry).await;
-    out.push(SendAttemptResult {
-        channel: channel.to_string(),
-        role: role.to_string(),
-        recipient: recipient.to_string(),
-        status,
-        error,
-    });
 }

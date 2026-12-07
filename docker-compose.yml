@@ -14,8 +14,19 @@ services:
       - CMK_SITE=${CMK_SITE:-cmk}
       - CMK_USERNAME=${CMK_USERNAME:-automation}
       - CMK_SECRET=${CMK_SECRET:-}
-      - CMK_INSECURE_TLS=${CMK_INSECURE_TLS:-true}
-      - CSP_FRAME_ANCESTORS=${CSP_FRAME_ANCESTORS:-*}
+      - CMK_INSECURE_TLS=${CMK_INSECURE_TLS:-false}
+      - CMK_LIVESTATUS_ADDR=${CMK_LIVESTATUS_ADDR:-}
+      - CMK_LIVESTATUS_PORT=${CMK_LIVESTATUS_PORT:-6557}
+      - CSP_FRAME_ANCESTORS=${CSP_FRAME_ANCESTORS:-'self'}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}
+      - NOC_API_TOKEN=${NOC_API_TOKEN:-}
       - RUST_LOG=${RUST_LOG:-cmk_noc=info}
     volumes:
       - ./data:/app/data
+      # Opsional: mount socket Livestatus langsung jika berjalan di host yang sama dengan container/site Checkmk
+      # - /omd/sites/cmk/tmp/run/live:/omd/sites/cmk/tmp/run/live:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M

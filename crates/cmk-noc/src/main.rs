@@ -16,7 +16,7 @@ use crate::store::SettingsStore;
 use crate::types::{HostContactProfile, RuntimeConnectionConfig};
 use axum::{
     extract::{ConnectInfo, Query, State},
-    http::{header, HeaderValue, Request, StatusCode},
+    http::{header, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -33,8 +33,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
-use tower_http::cors::CorsLayer;
-use tracing::info;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tracing::{info, warn};
 
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 
@@ -45,10 +45,15 @@ struct AppState {
     started_at: Instant,
     rate_limits: Arc<DashMap<String, (Instant, u32)>>,
     frame_ancestors: String,
+    api_token: Option<Arc<String>>,
 }
 
 impl AppState {
     fn check_rate_limit(&self, key: &str, max_per_min: u32) -> bool {
+        if self.rate_limits.len() > 1024 {
+            self.rate_limits
+                .retain(|_, (started, _)| started.elapsed() < Duration::from_secs(60));
+        }
         let now = Instant::now();
         let mut entry = self.rate_limits.entry(key.to_string()).or_insert((now, 0));
         if entry.value().0.elapsed() >= Duration::from_secs(60) {
@@ -61,6 +66,54 @@ impl AppState {
             false
         }
     }
+}
+
+fn read_port_from_env() -> u16 {
+    std::env::var("PORT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("NOC_PORT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(3010)
+}
+
+fn read_frame_ancestors_from_env() -> String {
+    std::env::var("CSP_FRAME_ANCESTORS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "'self'".to_string())
+}
+
+fn build_cors_layer() -> CorsLayer {
+    let raw = std::env::var("CORS_ALLOWED_ORIGINS").unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return CorsLayer::new();
+    }
+    let parts: Vec<&str> = trimmed
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.contains(&"*") {
+        return CorsLayer::permissive();
+    }
+    let origins: Vec<HeaderValue> = parts
+        .into_iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
+    if origins.is_empty() {
+        return CorsLayer::new();
+    }
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT])
 }
 
 #[tokio::main]
@@ -80,13 +133,19 @@ async fn main() {
         .unwrap_or_else(|_| PathBuf::from("./data"));
     let _ = tokio::fs::create_dir_all(&data_dir).await;
 
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(3010);
+    let port = read_port_from_env();
     let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
-    let frame_ancestors =
-        std::env::var("CSP_FRAME_ANCESTORS").unwrap_or_else(|_| "*".to_string());
+    let frame_ancestors = read_frame_ancestors_from_env();
+    let api_token = std::env::var("NOC_API_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(Arc::new);
+    if api_token.is_none() {
+        warn!(
+            "NOC_API_TOKEN tidak diset; endpoint sensitif berjalan tanpa autentikasi Bearer token."
+        );
+    }
 
     let store = Arc::new(SettingsStore::new(&data_dir));
     let cmk = Arc::new(CmkClientManager::new(&data_dir, store.clone()));
@@ -100,15 +159,15 @@ async fn main() {
         started_at: Instant::now(),
         rate_limits: Arc::new(DashMap::new()),
         frame_ancestors,
+        api_token,
     };
 
-    let app = Router::new()
-        .route("/", get(handle_ui))
-        .route("/api/healthz", get(handle_healthz))
-        .route("/api/checkmk/overview", get(handle_overview))
-        .route("/api/checkmk/config", get(handle_get_config).post(handle_post_config))
+    let protected_routes = Router::new()
+        .route(
+            "/api/checkmk/config",
+            get(handle_get_config).post(handle_post_config),
+        )
         .route("/api/checkmk/acknowledge", post(handle_acknowledge))
-        .route("/api/checkmk/export", get(handle_export))
         .route(
             "/api/notifications/settings",
             get(handle_get_settings).post(handle_post_settings),
@@ -118,12 +177,26 @@ async fn main() {
             post(handle_upsert_contact).delete(handle_delete_contact),
         )
         .route("/api/notifications/test", post(handle_test_notification))
-        .route("/api/notifications/send-host", post(handle_send_host_notification))
+        .route(
+            "/api/notifications/send-host",
+            post(handle_send_host_notification),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            bearer_auth_middleware,
+        ));
+
+    let app = Router::new()
+        .route("/", get(handle_ui))
+        .route("/api/healthz", get(handle_healthz))
+        .route("/api/checkmk/overview", get(handle_overview))
+        .route("/api/checkmk/export", get(handle_export))
+        .merge(protected_routes)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_headers_middleware,
         ))
-        .layer(CorsLayer::permissive())
+        .layer(build_cors_layer())
         .with_state(state);
 
     let bind_addr: SocketAddr = format!("{host}:{port}")
@@ -145,14 +218,85 @@ async fn main() {
     .expect("Server Axum berhenti dengan error");
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn bearer_auth_middleware(
+    State(state): State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if let Some(expected) = state.api_token.as_ref() {
+        if req.method() != Method::OPTIONS {
+            let provided = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .map(str::trim);
+            let authorized = provided
+                .map(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
+                .unwrap_or(false);
+            if !authorized {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Unauthorized: header Authorization Bearer NOC_API_TOKEN tidak valid."
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
+fn extract_origin(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let host_port = rest.split(['/', '?', '#']).next()?.trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host_port}"))
+}
+
 async fn security_headers_middleware(
     State(state): State<AppState>,
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let effective_ancestors = if state.frame_ancestors.contains("'self'") {
+        let cfg = state.cmk.get_effective_config().await;
+        if let Some(origin) = extract_origin(&cfg.base_url) {
+            if state
+                .frame_ancestors
+                .split_whitespace()
+                .any(|tok| tok == origin)
+            {
+                state.frame_ancestors.clone()
+            } else {
+                format!("{} {origin}", state.frame_ancestors)
+            }
+        } else {
+            state.frame_ancestors.clone()
+        }
+    } else {
+        state.frame_ancestors.clone()
+    };
+
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
-    if let Ok(csp) = HeaderValue::from_str(&format!("frame-ancestors {}", state.frame_ancestors)) {
+    if let Ok(csp) = HeaderValue::from_str(&format!("frame-ancestors {effective_ancestors}")) {
         headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
     headers.insert(
@@ -259,7 +403,9 @@ async fn handle_post_config(
         if candidate.base_url.is_empty() {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "error": "Mohon isi Checkmk Server URL terlebih dahulu."})),
+                Json(
+                    json!({"ok": false, "error": "Mohon isi Checkmk Server URL terlebih dahulu."}),
+                ),
             );
         }
         return match state.cmk.test_connection(&candidate).await {
@@ -318,7 +464,10 @@ async fn handle_acknowledge(
     }
 
     let id = body.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or_default();
+    let kind = body
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     let host_name = body
         .get("hostName")
         .and_then(|v| v.as_str())
@@ -336,7 +485,11 @@ async fn handle_acknowledge(
         );
     }
 
-    match state.cmk.acknowledge(id, kind, host_name, svc, comment).await {
+    match state
+        .cmk
+        .acknowledge(id, kind, host_name, svc, comment)
+        .await
+    {
         Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -383,7 +536,10 @@ async fn handle_export(
         html.push_str("</table></body></html>");
         return (
             [
-                (header::CONTENT_TYPE, "application/vnd.ms-excel; charset=utf-8"),
+                (
+                    header::CONTENT_TYPE,
+                    "application/vnd.ms-excel; charset=utf-8",
+                ),
                 (
                     header::CONTENT_DISPOSITION,
                     &format!("attachment; filename=\"checkmk_noc_hosts_{stamp}.xls\""),
@@ -440,7 +596,10 @@ async fn handle_post_settings(
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
     match state.store.update_settings(body).await {
-        Ok(pub_cfg) => (StatusCode::OK, Json(json!({"ok": true, "settings": pub_cfg}))),
+        Ok(pub_cfg) => (
+            StatusCode::OK,
+            Json(json!({"ok": true, "settings": pub_cfg})),
+        ),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error": e})),
@@ -571,7 +730,9 @@ async fn handle_test_notification(
     match res {
         Ok(()) => (
             StatusCode::OK,
-            Json(json!({"ok": true, "message": format!("Tes notifikasi {channel} berhasil dikirim!")})),
+            Json(
+                json!({"ok": true, "message": format!("Tes notifikasi {channel} berhasil dikirim!")}),
+            ),
         ),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -618,7 +779,9 @@ async fn handle_send_host_notification(
     if !settings.smtp.enabled && !settings.telegram.enabled && !settings.whatsapp.enabled {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "Aktifkan minimal 1 kanal (SMTP Email / Telegram / WhatsApp) di menu Settings terlebih dahulu."})),
+            Json(
+                json!({"ok": false, "error": "Aktifkan minimal 1 kanal (SMTP Email / Telegram / WhatsApp) di menu Settings terlebih dahulu."}),
+            ),
         );
     }
 
@@ -627,26 +790,41 @@ async fn handle_send_host_notification(
     let host_alerts: Vec<crate::types::AlertItem> = snap
         .alerts
         .iter()
-        .filter(|a| a.host_name == host_name && (a.kind == "SERVICE" || a.device_category == "INFRA"))
+        .filter(|a| {
+            a.host_name == host_name && (a.kind == "SERVICE" || a.device_category == "INFRA")
+        })
         .cloned()
         .collect();
 
     let results = if !host_alerts.is_empty() {
-        let mut all_res = dispatch_scheduled_digest(&state.store, &settings, "PIC", "MANUAL", &host_alerts).await;
+        let mut all_res =
+            dispatch_scheduled_digest(&state.store, &settings, "PIC", "MANUAL", &host_alerts).await;
         if all_res.is_empty() {
-            all_res = dispatch_scheduled_digest(&state.store, &settings, "NOC", "MANUAL", &host_alerts).await;
+            all_res =
+                dispatch_scheduled_digest(&state.store, &settings, "NOC", "MANUAL", &host_alerts)
+                    .await;
         }
         if include_supervisor {
-            let mut sup_res =
-                dispatch_scheduled_digest(&state.store, &settings, "ATASAN", "MANUAL", &host_alerts).await;
+            let mut sup_res = dispatch_scheduled_digest(
+                &state.store,
+                &settings,
+                "ATASAN",
+                "MANUAL",
+                &host_alerts,
+            )
+            .await;
             all_res.append(&mut sup_res);
         }
         all_res
     } else {
         let inc = IncidentPayload {
             host_name: host_name.to_string(),
-            host_address: host.map(|h| h.address.clone()).unwrap_or_else(|| "-".to_string()),
-            folder: host.map(|h| h.folder.clone()).unwrap_or_else(|| "/".to_string()),
+            host_address: host
+                .map(|h| h.address.clone())
+                .unwrap_or_else(|| "-".to_string()),
+            folder: host
+                .map(|h| h.folder.clone())
+                .unwrap_or_else(|| "/".to_string()),
             service_description: Some("Laporan Status Host".to_string()),
             severity: "INFO".to_string(),
             output: if custom_note.is_empty() {
@@ -671,9 +849,7 @@ async fn handle_send_host_notification(
 
     let ok_cnt = results.iter().filter(|r| r.status == "OK").count();
     let fail_cnt = results.len() - ok_cnt;
-    let first_err = results
-        .iter()
-        .find_map(|r| r.error.clone());
+    let first_err = results.iter().find_map(|r| r.error.clone());
 
     if ok_cnt > 0 {
         (
@@ -740,4 +916,26 @@ async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
 
     let _ = shutdown_tx.send(true);
     info!("Shutdown signal received, stopping HTTP server");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_origin_and_checks_constant_time_equality() {
+        assert_eq!(
+            extract_origin("http://192.168.55.112:8081/cmk/check_mk/").as_deref(),
+            Some("http://192.168.55.112:8081")
+        );
+        assert_eq!(
+            extract_origin("https://cmk.example.com/site").as_deref(),
+            Some("https://cmk.example.com")
+        );
+        assert!(extract_origin("").is_none());
+
+        assert!(constant_time_eq(b"secret-123", b"secret-123"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-124"));
+        assert!(!constant_time_eq(b"short", b"longer-token"));
+    }
 }

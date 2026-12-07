@@ -62,8 +62,8 @@ fn is_alert_eligible(alert: &AlertItem, rules: &AlertRulesConfig) -> bool {
     }
 }
 
-fn collect_due_roles<'a>(
-    rules: &'a AlertRulesConfig,
+fn collect_due_roles(
+    rules: &AlertRulesConfig,
     today: &str,
     hm: &str,
     fired_slots: &DashSet<String>,
@@ -219,7 +219,11 @@ async fn run_cycle(
         cooldowns.insert(
             alert.id.clone(),
             CooldownEntry {
-                main_sent_at: if need_main { Some(now) } else { prev.main_sent_at },
+                main_sent_at: if need_main {
+                    Some(now)
+                } else {
+                    prev.main_sent_at
+                },
                 supervisor_sent_at: if need_sup {
                     Some(now)
                 } else {

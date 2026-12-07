@@ -9,7 +9,7 @@ use crate::xlsx::{
 };
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,16 +19,18 @@ fn main() {
     if let Err(err) = run_cgi() {
         write_json_response(
             500,
-            &format!("{{\"status\":\"error\",\"error\":\"{}\"}}", json_escape(&err)),
+            &format!(
+                "{{\"status\":\"error\",\"error\":\"{}\"}}",
+                json_escape(&err)
+            ),
         );
     }
 }
 
 fn run_cgi() -> Result<(), String> {
     let site = std::env::var("OMD_SITE").unwrap_or_else(|_| "cmk".to_string());
-    let omd_root = PathBuf::from(
-        std::env::var("OMD_ROOT").unwrap_or_else(|_| format!("/omd/sites/{site}")),
-    );
+    let omd_root =
+        PathBuf::from(std::env::var("OMD_ROOT").unwrap_or_else(|_| format!("/omd/sites/{site}")));
     let live_socket = omd_root.join("tmp/run/live");
     let perfdata_dir = omd_root.join("var/pnp4nagios/perfdata");
     let rrdtool_cand = omd_root.join("bin/rrdtool");
@@ -58,7 +60,7 @@ fn run_cgi() -> Result<(), String> {
     }
 }
 
-fn handle_api_noc_live(site: &str, live_socket: &PathBuf) -> Result<(), String> {
+fn handle_api_noc_live(site: &str, live_socket: &Path) -> Result<(), String> {
     let hosts_lql = "GET hosts\nColumns: name alias address state hard_state acknowledged scheduled_downtime_depth plugin_output perf_data last_check last_state_change filename num_services_ok num_services_warn num_services_crit num_services_unknown";
     let svcs_lql = "GET services\nColumns: host_name description state hard_state acknowledged scheduled_downtime_depth plugin_output perf_data last_check last_state_change check_command";
 
@@ -77,7 +79,7 @@ fn handle_api_noc_live(site: &str, live_socket: &PathBuf) -> Result<(), String> 
     Ok(())
 }
 
-fn handle_catalog(live_socket: &PathBuf) -> Result<(), String> {
+fn handle_catalog(live_socket: &Path) -> Result<(), String> {
     let h_raw = query_livestatus_raw(
         live_socket,
         "GET hosts\nColumns: name alias address state num_services_ok num_services_warn num_services_crit",
@@ -137,8 +139,8 @@ fn handle_catalog(live_socket: &PathBuf) -> Result<(), String> {
 
 fn handle_compare_json(
     rrdtool_bin: &str,
-    perfdata_dir: &PathBuf,
-    live_socket: &PathBuf,
+    perfdata_dir: &Path,
+    live_socket: &Path,
     params: &HashMap<String, String>,
 ) -> Result<(), String> {
     let tz_off = detect_local_tz_offset_sec();
@@ -171,7 +173,11 @@ fn handle_compare_json(
         perfdata_dir,
         &target_hosts,
         "",
-        if multi_svcs.is_empty() { svc_filter } else { "" },
+        if multi_svcs.is_empty() {
+            svc_filter
+        } else {
+            ""
+        },
         start,
         end,
         48,
@@ -250,9 +256,9 @@ fn handle_compare_json(
 
 fn handle_download(
     site: &str,
-    live_socket: &PathBuf,
+    live_socket: &Path,
     rrdtool_bin: &str,
-    perfdata_dir: &PathBuf,
+    perfdata_dir: &Path,
     params: &HashMap<String, String>,
 ) -> Result<(), String> {
     let tz_off = detect_local_tz_offset_sec();
@@ -269,7 +275,12 @@ fn handle_download(
 
     let exact_host = clean_lql_val(params.get("host").map(|s| s.as_str()).unwrap_or_default());
     let host_regex = if exact_host.is_empty() {
-        clean_lql_val(params.get("host_regex").map(|s| s.as_str()).unwrap_or_default())
+        clean_lql_val(
+            params
+                .get("host_regex")
+                .map(|s| s.as_str())
+                .unwrap_or_default(),
+        )
     } else {
         String::new()
     };
@@ -305,7 +316,14 @@ fn handle_download(
         let mut lql = String::from(
             "GET services\nColumns: host_name description state plugin_output perf_data last_check last_state_change check_command",
         );
-        append_host_service_lql_filters(&mut lql, &exact_host, &host_regex, &exact_service, &service_filter, "description");
+        append_host_service_lql_filters(
+            &mut lql,
+            &exact_host,
+            &host_regex,
+            &exact_service,
+            &service_filter,
+            "description",
+        );
         let mut raw_rows = parse_json_2d_table(&query_livestatus_raw(live_socket, &lql, 25)?);
         raw_rows.sort_by(|a, b| {
             let rank = |code: &str| match code {
@@ -387,13 +405,23 @@ fn handle_download(
                         round3(r[7].parse::<f64>().unwrap_or(0.0) * 100.0),
                     )
                 };
-                let st = if up_pct >= 99.5 { 2 } else if up_pct >= 98.0 { 3 } else { 4 };
+                let st = if up_pct >= 99.5 {
+                    2
+                } else if up_pct >= 98.0 {
+                    3
+                } else {
+                    4
+                };
                 host_sla_rows.push((
                     up_pct,
                     vec![
                         CellVal::Text(r[0].clone()),
                         CellVal::StyledNum(up_pct, st),
-                        if down_pct > 0.0 { CellVal::StyledNum(down_pct, 4) } else { CellVal::Num(0.0) },
+                        if down_pct > 0.0 {
+                            CellVal::StyledNum(down_pct, 4)
+                        } else {
+                            CellVal::Num(0.0)
+                        },
                         CellVal::Num(unreach_pct),
                         CellVal::Num(round2(dur_up / 3600.0)),
                         CellVal::Num(round2(dur_down / 3600.0)),
@@ -402,7 +430,8 @@ fn handle_download(
                     ],
                 ));
             }
-            host_sla_rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            host_sla_rows
+                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         }
     }
 
@@ -412,7 +441,14 @@ fn handle_download(
         let mut lql = format!(
             "GET statehist\nColumns: host_name service_description\nFilter: time >= {start}\nFilter: time < {end}\nFilter: service_description !="
         );
-        append_host_service_lql_filters(&mut lql, &exact_host, &host_regex, &exact_service, &service_filter, "service_description");
+        append_host_service_lql_filters(
+            &mut lql,
+            &exact_host,
+            &host_regex,
+            &exact_service,
+            &service_filter,
+            "service_description",
+        );
         lql.push_str(
             "\nStats: sum duration_ok\nStats: sum duration_warning\nStats: sum duration_critical\nStats: sum duration_unknown\nStats: sum duration_unmonitored",
         );
@@ -434,15 +470,29 @@ fn handle_download(
                 let warn_pct = round3((d_warn / monitored) * 100.0);
                 let crit_pct = round3((d_crit / monitored) * 100.0);
                 let unkn_pct = round3((d_unkn / monitored) * 100.0);
-                let st = if ok_pct >= 99.0 { 2 } else if ok_pct >= 95.0 { 3 } else { 4 };
+                let st = if ok_pct >= 99.0 {
+                    2
+                } else if ok_pct >= 95.0 {
+                    3
+                } else {
+                    4
+                };
                 svc_sla_rows.push((
                     ok_pct,
                     vec![
                         CellVal::Text(r[0].clone()),
                         CellVal::Text(r[1].clone()),
                         CellVal::StyledNum(ok_pct, st),
-                        if warn_pct > 0.0 { CellVal::StyledNum(warn_pct, 3) } else { CellVal::Num(0.0) },
-                        if crit_pct > 0.0 { CellVal::StyledNum(crit_pct, 4) } else { CellVal::Num(0.0) },
+                        if warn_pct > 0.0 {
+                            CellVal::StyledNum(warn_pct, 3)
+                        } else {
+                            CellVal::Num(0.0)
+                        },
+                        if crit_pct > 0.0 {
+                            CellVal::StyledNum(crit_pct, 4)
+                        } else {
+                            CellVal::Num(0.0)
+                        },
                         CellVal::Num(unkn_pct),
                         CellVal::Num(round2(d_ok / 3600.0)),
                         CellVal::Num(round2(d_crit / 3600.0)),
@@ -460,7 +510,14 @@ fn handle_download(
         let mut lql = format!(
             "GET log\nColumns: time type host_name service_description state state_type plugin_output\nFilter: time >= {start}\nFilter: time < {end}\nFilter: class = 1\nFilter: state_type = HARD"
         );
-        append_host_service_lql_filters(&mut lql, &exact_host, &host_regex, &exact_service, &service_filter, "service_description");
+        append_host_service_lql_filters(
+            &mut lql,
+            &exact_host,
+            &host_regex,
+            &exact_service,
+            &service_filter,
+            "service_description",
+        );
         lql.push_str("\nLimit: 15000");
         if let Ok(raw) = query_livestatus_raw(live_socket, &lql, 45) {
             for r in parse_json_2d_table(&raw) {
@@ -498,8 +555,7 @@ fn handle_download(
     }
 
     // 5. RRD Summary, Time-Series Matrix, Loss Log & Multi-Charts
-    let need_rrd = matches!(scope, "full" | "rrd" | "rrd_matrix")
-        || (fmt == "xlsx" && include_rrd);
+    let need_rrd = matches!(scope, "full" | "rrd" | "rrd_matrix") || (fmt == "xlsx" && include_rrd);
     let multi_svcs: Vec<String> = params
         .get("services")
         .map(|s| {
@@ -515,8 +571,16 @@ fn handle_download(
             rrdtool_bin,
             perfdata_dir,
             &target_hosts,
-            if multi_svcs.is_empty() { &exact_service } else { "" },
-            if multi_svcs.is_empty() { &service_filter } else { "" },
+            if multi_svcs.is_empty() {
+                &exact_service
+            } else {
+                ""
+            },
+            if multi_svcs.is_empty() {
+                &service_filter
+            } else {
+                ""
+            },
             start,
             end,
             45,
@@ -534,7 +598,11 @@ fn handle_download(
 
     let matrix_series_limit = 30usize.min(rrd_matrix.series.len());
     let matrix_series = &rrd_matrix.series[..matrix_series_limit];
-    let chart_specs = if fmt == "xlsx" && include_rrd && rrd_matrix.timestamps.len() >= 2 && !matrix_series.is_empty() {
+    let chart_specs = if fmt == "xlsx"
+        && include_rrd
+        && rrd_matrix.timestamps.len() >= 2
+        && !matrix_series.is_empty()
+    {
         build_multi_charts(matrix_series, rrd_matrix.timestamps.len() + 1)
     } else {
         Vec::new()
@@ -572,21 +640,83 @@ fn handle_download(
         sheets.push(Worksheet {
             name: "Ringkasan SLA".into(),
             rows: vec![
-                vec![CellVal::Text("Parameter Laporan".into()), CellVal::Text("Nilai".into()), CellVal::Text("Keterangan".into())],
-                vec![CellVal::Text("Checkmk Site".into()), CellVal::Text(site.into()), CellVal::Text("Diekspor langsung dari server Checkmk".into())],
-                vec![CellVal::Text("Target Host".into()), CellVal::Text(target_host_label.clone()), CellVal::Text("Cakupan host pada laporan".into())],
-                vec![CellVal::Text("Target Service".into()), CellVal::Text(target_svc_label.clone()), CellVal::Text("Cakupan service pada laporan".into())],
-                vec![CellVal::Text("Periode Histori".into()), CellVal::Text(format!("{start_label} s/d {end_label}")), CellVal::Text(duration_label)],
-                vec![CellVal::Text("Waktu Generate".into()), CellVal::Text(format_ts_hms(now, tz_off)), CellVal::Text("Waktu lokal server".into())],
-                vec![CellVal::Text("Service Terkini".into()), CellVal::Num(live_svc_rows.len() as f64), CellVal::Text("Snapshot status service live".into())],
-                vec![CellVal::Text("Jumlah Host (SLA)".into()), CellVal::Num(host_sla_rows.len() as f64), CellVal::Text("Dari Livestatus statehist".into())],
-                vec![CellVal::Text("Rata-rata SLA Host (%)".into()), CellVal::StyledNum(avg_host_sla, if avg_host_sla >= 99.0 { 2 } else { 3 }), CellVal::Text("Persentase UP rata-rata".into())],
-                vec![CellVal::Text("Jumlah Service (SLA)".into()), CellVal::Num(svc_sla_rows.len() as f64), CellVal::Text("Dari Livestatus statehist".into())],
-                vec![CellVal::Text("Rata-rata SLA Service (%)".into()), CellVal::StyledNum(avg_svc_sla, if avg_svc_sla >= 99.0 { 2 } else { 3 }), CellVal::Text("Persentase OK rata-rata".into())],
-                vec![CellVal::Text("Total Kejadian HARD Alert".into()), CellVal::Num(alert_rows.len() as f64), CellVal::Text("HOST ALERT & SERVICE ALERT".into())],
-                vec![CellVal::Text("Total Seri Metrik RRD".into()), CellVal::Num(rrd_matrix.series.len() as f64), CellVal::Text("Ringkasan Min / Avg / Peak / Last".into())],
-                vec![CellVal::Text("Titik Data Matrix RRD".into()), CellVal::Num(rrd_matrix.timestamps.len() as f64), CellVal::Text("Baris angka pasti per timestamp di sheet Data Grafik RRD".into())],
-                vec![CellVal::Text("Grafik Native Excel".into()), CellVal::Num(chart_specs.len() as f64), CellVal::Text("Jumlah chart otomatis di sheet Grafik Metrik".into())],
+                vec![
+                    CellVal::Text("Parameter Laporan".into()),
+                    CellVal::Text("Nilai".into()),
+                    CellVal::Text("Keterangan".into()),
+                ],
+                vec![
+                    CellVal::Text("Checkmk Site".into()),
+                    CellVal::Text(site.into()),
+                    CellVal::Text("Diekspor langsung dari server Checkmk".into()),
+                ],
+                vec![
+                    CellVal::Text("Target Host".into()),
+                    CellVal::Text(target_host_label.clone()),
+                    CellVal::Text("Cakupan host pada laporan".into()),
+                ],
+                vec![
+                    CellVal::Text("Target Service".into()),
+                    CellVal::Text(target_svc_label.clone()),
+                    CellVal::Text("Cakupan service pada laporan".into()),
+                ],
+                vec![
+                    CellVal::Text("Periode Histori".into()),
+                    CellVal::Text(format!("{start_label} s/d {end_label}")),
+                    CellVal::Text(duration_label),
+                ],
+                vec![
+                    CellVal::Text("Waktu Generate".into()),
+                    CellVal::Text(format_ts_hms(now, tz_off)),
+                    CellVal::Text("Waktu lokal server".into()),
+                ],
+                vec![
+                    CellVal::Text("Service Terkini".into()),
+                    CellVal::Num(live_svc_rows.len() as f64),
+                    CellVal::Text("Snapshot status service live".into()),
+                ],
+                vec![
+                    CellVal::Text("Jumlah Host (SLA)".into()),
+                    CellVal::Num(host_sla_rows.len() as f64),
+                    CellVal::Text("Dari Livestatus statehist".into()),
+                ],
+                vec![
+                    CellVal::Text("Rata-rata SLA Host (%)".into()),
+                    CellVal::StyledNum(avg_host_sla, if avg_host_sla >= 99.0 { 2 } else { 3 }),
+                    CellVal::Text("Persentase UP rata-rata".into()),
+                ],
+                vec![
+                    CellVal::Text("Jumlah Service (SLA)".into()),
+                    CellVal::Num(svc_sla_rows.len() as f64),
+                    CellVal::Text("Dari Livestatus statehist".into()),
+                ],
+                vec![
+                    CellVal::Text("Rata-rata SLA Service (%)".into()),
+                    CellVal::StyledNum(avg_svc_sla, if avg_svc_sla >= 99.0 { 2 } else { 3 }),
+                    CellVal::Text("Persentase OK rata-rata".into()),
+                ],
+                vec![
+                    CellVal::Text("Total Kejadian HARD Alert".into()),
+                    CellVal::Num(alert_rows.len() as f64),
+                    CellVal::Text("HOST ALERT & SERVICE ALERT".into()),
+                ],
+                vec![
+                    CellVal::Text("Total Seri Metrik RRD".into()),
+                    CellVal::Num(rrd_matrix.series.len() as f64),
+                    CellVal::Text("Ringkasan Min / Avg / Peak / Last".into()),
+                ],
+                vec![
+                    CellVal::Text("Titik Data Matrix RRD".into()),
+                    CellVal::Num(rrd_matrix.timestamps.len() as f64),
+                    CellVal::Text(
+                        "Baris angka pasti per timestamp di sheet Data Grafik RRD".into(),
+                    ),
+                ],
+                vec![
+                    CellVal::Text("Grafik Native Excel".into()),
+                    CellVal::Num(chart_specs.len() as f64),
+                    CellVal::Text("Jumlah chart otomatis di sheet Grafik Metrik".into()),
+                ],
             ],
         });
     }
@@ -683,7 +813,11 @@ fn handle_download(
             rows.push(vec![
                 CellVal::Text(s.host.clone()),
                 CellVal::Text(s.metric_display.clone()),
-                CellVal::Text(if s.unit.is_empty() { "-".into() } else { s.unit.clone() }),
+                CellVal::Text(if s.unit.is_empty() {
+                    "-".into()
+                } else {
+                    s.unit.clone()
+                }),
                 CellVal::Num(s.min),
                 CellVal::Num(s.avg),
                 CellVal::Num(s.max),
@@ -698,7 +832,10 @@ fn handle_download(
     }
 
     // Sheet 7: Data Grafik RRD (Genuine Empty Cells when offline!)
-    if !rrd_matrix.timestamps.is_empty() && !matrix_series.is_empty() && (matches!(scope, "full" | "rrd" | "rrd_matrix") || include_rrd) {
+    if !rrd_matrix.timestamps.is_empty()
+        && !matrix_series.is_empty()
+        && (matches!(scope, "full" | "rrd" | "rrd_matrix") || include_rrd)
+    {
         let multi_host = {
             let first = &matrix_series[0].host;
             matrix_series.iter().any(|s| &s.host != first)
@@ -736,8 +873,17 @@ fn handle_download(
         sheets.push(Worksheet {
             name: "Data Grafik RRD".into(),
             rows: vec![
-                vec![CellVal::Text("Waktu".into()), CellVal::Text("Informasi".into())],
-                vec![CellVal::Text("-".into()), CellVal::Text("Tidak ditemukan data RRD pada filter host/service & periode yang dipilih.".into())],
+                vec![
+                    CellVal::Text("Waktu".into()),
+                    CellVal::Text("Informasi".into()),
+                ],
+                vec![
+                    CellVal::Text("-".into()),
+                    CellVal::Text(
+                        "Tidak ditemukan data RRD pada filter host/service & periode yang dipilih."
+                            .into(),
+                    ),
+                ],
             ],
         });
     }
@@ -790,7 +936,11 @@ fn handle_download(
         ],
     };
 
-    let host_slug = sanitize_fn_slug(if exact_host.is_empty() { "all" } else { &exact_host });
+    let host_slug = sanitize_fn_slug(if exact_host.is_empty() {
+        "all"
+    } else {
+        &exact_host
+    });
     let filename_base = format!(
         "checkmk-{site}-{host_slug}-{scope}-{}_to_{}",
         sanitize_fn_slug(&start_label),
@@ -838,7 +988,9 @@ fn handle_download(
 }
 
 fn build_multi_charts(matrix_series: &[RrdSeries], last_row: usize) -> Vec<NativeLineChartSpec> {
-    let palette = ["10B981", "2563EB", "F59E0B", "EF4444", "8B5CF6", "06B6D4", "EC4899", "84CC16"];
+    let palette = [
+        "10B981", "2563EB", "F59E0B", "EF4444", "8B5CF6", "06B6D4", "EC4899", "84CC16",
+    ];
     let mut charts = Vec::new();
 
     let mut loss_refs = Vec::new();
@@ -876,7 +1028,11 @@ fn build_multi_charts(matrix_series: &[RrdSeries], last_row: usize) -> Vec<Nativ
                 .take(2)
                 .collect::<Vec<_>>()
                 .join(" ");
-            let gkey = format!("{} — {}", s.host, if prefix.is_empty() { "Metrik" } else { &prefix });
+            let gkey = format!(
+                "{} — {}",
+                s.host,
+                if prefix.is_empty() { "Metrik" } else { &prefix }
+            );
             if let Some(g) = general_groups.iter_mut().find(|(k, _)| k == &gkey) {
                 if g.1.len() < 6 {
                     g.1.push((idx, s));
@@ -976,7 +1132,7 @@ fn append_host_service_lql_filters(
 }
 
 fn resolve_target_hosts(
-    live_socket: &PathBuf,
+    live_socket: &Path,
     exact_host: &str,
     host_regex: &str,
 ) -> Result<Vec<String>, String> {
@@ -1109,7 +1265,13 @@ fn human_duration_label(sec: i64) -> String {
 fn sanitize_fn_slug(s: &str) -> String {
     let out: String = s
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(36)
         .collect();
     out.trim_matches('_').to_string()

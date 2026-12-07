@@ -14,20 +14,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           AUTH=$(printf "x-access-token:%s" "$GH_TOKEN" | base64 -w0)
-          git -c http.extraheader="AUTHORIZATION: basic ${AUTH}" clone --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" .
-          if [ -n "${GITHUB_SHA}" ]; then
-            git -c http.extraheader="AUTHORIZATION: basic ${AUTH}" fetch --depth 1 origin "${GITHUB_SHA}" || true
-            git checkout "${GITHUB_SHA}" || true
-          fi
+          git -c http.extraheader="AUTHORIZATION: basic ${AUTH}" clone --no-checkout --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git -c http.extraheader="AUTHORIZATION: basic ${AUTH}" fetch --depth 1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
+          components: rustfmt, clippy
       - name: Install musl-tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Cargo Check & Unit Tests
+      - name: Rust Format Check
+        run: cargo fmt --all -- --check
+      - name: Clippy Lint Check
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Cargo Unit Tests & Musl Build
         run: |
-          cargo test --workspace
-          cargo build --release -p cmk-exporter --target x86_64-unknown-linux-musl
+          cargo test --workspace --locked
+          cargo build --release --locked -p cmk-exporter --target x86_64-unknown-linux-musl
       - name: Verify OMD Add-on Hooks
         run: |
           python3 -m py_compile checkmk-addon/cmk_addon_menu.py

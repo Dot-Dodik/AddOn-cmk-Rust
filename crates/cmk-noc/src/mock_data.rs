@@ -1,4 +1,6 @@
-use crate::perfdata::{enrich_hosts_with_telemetry, is_down_eligible_health_service, parse_perf_data};
+use crate::perfdata::{
+    enrich_hosts_with_telemetry, is_down_eligible_health_service, parse_perf_data,
+};
 use crate::types::{
     AlertItem, CmkHost, CmkService, ConnectionInfo, DashboardSnapshot, FleetSummary, HostState,
     ServiceState,
@@ -18,7 +20,10 @@ pub fn acknowledge_mock_target(id: &str) {
     ack_set().insert(id.to_string());
 }
 
-pub fn build_alerts_and_summary(hosts: &[CmkHost], services: &[CmkService]) -> (Vec<AlertItem>, FleetSummary) {
+pub fn build_alerts_and_summary(
+    hosts: &[CmkHost],
+    services: &[CmkService],
+) -> (Vec<AlertItem>, FleetSummary) {
     let mut alerts = Vec::new();
     let mut host_map: HashMap<&str, &CmkHost> = HashMap::new();
 
@@ -174,7 +179,9 @@ pub fn build_alerts_and_summary(hosts: &[CmkHost], services: &[CmkService]) -> (
                 },
                 host_name: s.host_name.clone(),
                 host_address: parent.map(|p| p.address.clone()).unwrap_or_default(),
-                folder: parent.map(|p| p.folder.clone()).unwrap_or_else(|| "/".to_string()),
+                folder: parent
+                    .map(|p| p.folder.clone())
+                    .unwrap_or_else(|| "/".to_string()),
                 service_description: Some(s.description.clone()),
                 output: if parent_is_up {
                     s.output.clone()
@@ -192,7 +199,8 @@ pub fn build_alerts_and_summary(hosts: &[CmkHost], services: &[CmkService]) -> (
 
     // Sort alerts: unhandled first, then INFRA DOWN > INFRA CRIT > ENDPOINT CRIT (incl. Down Battery/Storage) > WARNING > ENDPOINT OFFLINE
     alerts.sort_by(|a, b| {
-        let rank = |item: &AlertItem| match (item.device_category.as_str(), item.severity.as_str()) {
+        let rank = |item: &AlertItem| match (item.device_category.as_str(), item.severity.as_str())
+        {
             ("INFRA", "DOWN") => 0,
             ("INFRA", "CRITICAL") => 1,
             (_, "CRITICAL") => 2,
@@ -234,7 +242,8 @@ pub fn build_alerts_and_summary(hosts: &[CmkHost], services: &[CmkService]) -> (
         summary.avg_ram_percent = Some(((ram_sum / ram_cnt as f64) * 10.0).round() / 10.0);
     }
     if disk_cnt > 0 {
-        summary.avg_disk_health_percent = Some(((disk_sum / disk_cnt as f64) * 10.0).round() / 10.0);
+        summary.avg_disk_health_percent =
+            Some(((disk_sum / disk_cnt as f64) * 10.0).round() / 10.0);
     }
 
     (alerts, summary)
@@ -407,7 +416,8 @@ pub fn generate_mock_snapshot(
             host_name: "pc-cabang-kediri-01".into(),
             description: "Health_Storage (Kingston SSD 256GB)".into(),
             state: ServiceState::WARN,
-            acknowledged: acks.contains("SVC::pc-cabang-kediri-01::Health_Storage (Kingston SSD 256GB)"),
+            acknowledged: acks
+                .contains("SVC::pc-cabang-kediri-01::Health_Storage (Kingston SSD 256GB)"),
             in_downtime: false,
             output: "WARN - Health: 76% (Perlu pemantauan wear level SSD) | Temp: 41C".into(),
             perf_data: "health=76%;80;50|temp=41".into(),

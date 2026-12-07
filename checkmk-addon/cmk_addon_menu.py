@@ -8,19 +8,33 @@ Checkmk GUI Menu Hook (~120 lines) for Checkmk Rust Add-on Suite:
 """
 
 import os
+import sys
+import tempfile
 import urllib.parse
 import datetime
 import traceback
 
-LOG_FILE = "/tmp/cmk_rust_addon.log"
+
+def _resolve_log_file() -> str:
+    omd_root = os.environ.get("OMD_ROOT", "").strip()
+    if omd_root:
+        omd_log_dir = os.path.join(omd_root, "var", "log")
+        if os.path.isdir(omd_log_dir):
+            return os.path.join(omd_log_dir, "cmk_rust_addon.log")
+    uid = getattr(os, "getuid", lambda: 0)()
+    return os.path.join(tempfile.gettempdir(), f"cmk_rust_addon_{uid}.log")
+
+
+LOG_FILE = _resolve_log_file()
 
 
 def _log(msg: str) -> None:
+    line = f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
-    except OSError:
-        pass
+            f.write(line)
+    except OSError as exc:
+        sys.stderr.write(f"[cmk_rust_addon] Failed writing log {LOG_FILE}: {exc} | {line}")
 
 
 def _resolve_noc_url(site: str) -> str:

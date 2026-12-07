@@ -685,9 +685,28 @@
     let POLL_SEC = 10;
     let pollTimer = null;
 
+    async function apiFetch(url, opts = {}, silentAuth = false) {
+      const headers = new Headers(opts.headers || {});
+      const tok = localStorage.getItem('noc-api-token') || '';
+      if (tok && !headers.has('Authorization')) {
+        headers.set('Authorization', 'Bearer ' + tok);
+      }
+      let res = await fetch(url, { ...opts, headers });
+      if (res.status === 401 && !silentAuth) {
+        const entered = window.prompt('Server mengaktifkan NOC_API_TOKEN.\nMasukkan API Bearer Token Anda:');
+        if (entered && entered.trim()) {
+          localStorage.setItem('noc-api-token', entered.trim());
+          headers.set('Authorization', 'Bearer ' + entered.trim());
+          res = await fetch(url, { ...opts, headers });
+        }
+      }
+      return res;
+    }
+
     async function fetchContacts() {
       try {
-        const r = await fetch('/api/notifications/settings');
+        const r = await apiFetch('/api/notifications/settings', {}, true);
+        if (!r.ok) return;
         const s = await r.json();
         CONTACTS = s.contacts || {};
         if (s.alertRules?.signatureTitle) SIGNATURE_TITLE = s.alertRules.signatureTitle;
@@ -1064,7 +1083,7 @@
     }
 
     async function ackAlert(id, kind, hostName, serviceDescription) {
-      await fetch('/api/checkmk/acknowledge', {
+      await apiFetch('/api/checkmk/acknowledge', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ id, kind, hostName, serviceDescription: serviceDescription || undefined })
@@ -1073,7 +1092,7 @@
     }
 
     async function setHostCategory(hostName, categoryVal) {
-      await fetch('/api/notifications/contacts', {
+      await apiFetch('/api/notifications/contacts', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
@@ -1121,7 +1140,7 @@
       }
       const payload = readHostContactForm(hostName);
       try {
-        const r = await fetch('/api/notifications/contacts', {
+        const r = await apiFetch('/api/notifications/contacts', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify(payload)
@@ -1158,7 +1177,7 @@
       fb.style.color = 'var(--text-sub)';
       fb.textContent = 'Mengirim notifikasi dari server ke kontak ' + hostName + '...';
       try {
-        const r = await fetch('/api/notifications/send-host', {
+        const r = await apiFetch('/api/notifications/send-host', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({ hostName, includeSupervisor: false })
@@ -1373,8 +1392,9 @@
     }
 
     async function openConnModal() {
-      const r = await fetch('/api/checkmk/config');
+      const r = await apiFetch('/api/checkmk/config');
       const c = await r.json();
+      if (!r.ok && c.error) { alert(c.error); return; }
       document.getElementById('cfgMode').value = c.mode || 'auto';
       document.getElementById('cfgUrl').value = c.baseUrl || '';
       document.getElementById('cfgSite').value = c.site || 'cmk';
@@ -1400,7 +1420,7 @@
       const fb = document.getElementById('connFeedback');
       fb.style.color = 'var(--text-sub)';
       fb.textContent = 'Menguji koneksi ke server Checkmk...';
-      const r = await fetch('/api/checkmk/config', {
+      const r = await apiFetch('/api/checkmk/config', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ ...readConnForm(), action: 'test' })
       });
@@ -1414,7 +1434,7 @@
       fb.style.color = 'var(--text-sub)';
       fb.textContent = 'Menyimpan konfigurasi koneksi...';
       try {
-        const r = await fetch('/api/checkmk/config', {
+        const r = await apiFetch('/api/checkmk/config', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
           body: JSON.stringify(readConnForm())
         });
@@ -1474,8 +1494,9 @@
     }
 
     async function openSettingsModal() {
-      const r = await fetch('/api/notifications/settings');
+      const r = await apiFetch('/api/notifications/settings');
       const s = await r.json();
+      if (!r.ok && s.error) { alert(s.error); return; }
       CONTACTS = s.contacts || {};
       const ar = s.alertRules || {};
       document.getElementById('stAutoDispatch').checked = !!ar.autoDispatchEnabled;
@@ -1578,7 +1599,7 @@
           defaultSupervisorTarget: document.getElementById('waSupTarget').value
         }
       };
-      const r = await fetch('/api/notifications/settings', {
+      const r = await apiFetch('/api/notifications/settings', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(payload)
       });
@@ -1594,7 +1615,7 @@
       const fb = document.getElementById('stFeedback');
       fb.style.color = 'var(--text-sub)';
       fb.textContent = 'Mengirim pesan uji coba ' + channel + '...';
-      const r = await fetch('/api/notifications/test', {
+      const r = await apiFetch('/api/notifications/test', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ channel })
       });

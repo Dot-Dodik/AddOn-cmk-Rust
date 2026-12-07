@@ -146,7 +146,10 @@ fn detect_disk_type(desc: &str, output: &str) -> String {
         "NVMe".to_string()
     } else if combined.contains("ssd") {
         "SSD".to_string()
-    } else if combined.contains("hdd") || combined.contains("bad sector") || combined.contains("bad_sectors") {
+    } else if combined.contains("hdd")
+        || combined.contains("bad sector")
+        || combined.contains("bad_sectors")
+    {
         "HDD".to_string()
     } else {
         "SSD/HDD".to_string()
@@ -275,9 +278,18 @@ pub fn classify_device_category(
             {
                 return "INFRA".to_string();
             }
-            if ["endpoint", "client", "pc", "laptop", "pda", "android", "workstation", "kasir"]
-                .iter()
-                .any(|k| dt.contains(k))
+            if [
+                "endpoint",
+                "client",
+                "pc",
+                "laptop",
+                "pda",
+                "android",
+                "workstation",
+                "kasir",
+            ]
+            .iter()
+            .any(|k| dt.contains(k))
             {
                 return "ENDPOINT".to_string();
             }
@@ -327,10 +339,11 @@ pub fn classify_device_category(
         "/datacenter",
         "/infra",
     ];
-    if infra_folders
-        .iter()
-        .any(|f| folder_l == *f || folder_l.starts_with(&format!("{f}/")) || folder_l.starts_with(&format!("{f}_")))
-    {
+    if infra_folders.iter().any(|f| {
+        folder_l == *f
+            || folder_l.starts_with(&format!("{f}/"))
+            || folder_l.starts_with(&format!("{f}_"))
+    }) {
         return "INFRA".to_string();
     }
 
@@ -548,9 +561,12 @@ pub fn enrich_hosts_with_telemetry(
                             }
                         } else {
                             let out_l = svc.output.to_ascii_lowercase();
-                            if out_l.contains("smart: passed") || out_l.contains("kesehatan: sehat") {
+                            if out_l.contains("smart: passed") || out_l.contains("kesehatan: sehat")
+                            {
                                 Some(100.0)
-                            } else if out_l.contains("smart: failed") || svc.state == ServiceState::CRIT {
+                            } else if out_l.contains("smart: failed")
+                                || svc.state == ServiceState::CRIT
+                            {
                                 Some(25.0)
                             } else if svc.state == ServiceState::WARN {
                                 Some(75.0)
@@ -574,7 +590,10 @@ pub fn enrich_hosts_with_telemetry(
                 if let Some(ms) = extract_rtt_ms(&svc.metrics, &svc.output) {
                     let prio = if desc_l == "ping" {
                         0
-                    } else if desc_l.contains("gateway") || desc_l.contains("192.168.") || desc_l.contains("10.") {
+                    } else if desc_l.contains("gateway")
+                        || desc_l.contains("192.168.")
+                        || desc_l.contains("10.")
+                    {
                         1
                     } else {
                         2

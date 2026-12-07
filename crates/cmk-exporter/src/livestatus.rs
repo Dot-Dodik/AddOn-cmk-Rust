@@ -4,15 +4,43 @@ use std::path::Path;
 #[cfg(unix)]
 use std::time::Duration;
 
+#[allow(dead_code)]
+const MAX_LIVESTATUS_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB safety cap
+
 /// Sanitize a value before embedding into a Livestatus Query Language (LQL) filter line.
 pub fn clean_lql_val(val: &str) -> String {
     val.replace(['\r', '\n'], " ").trim().to_string()
 }
 
+/// Validate a Livestatus `fixed16` 16-byte response header and enforce the 64 MiB allocation cap.
+#[allow(dead_code)]
+pub fn parse_fixed16_header(header: &[u8; 16]) -> Result<(u16, usize), String> {
+    let header_str = std::str::from_utf8(header)
+        .map_err(|_| "Header Livestatus bukan ASCII valid".to_string())?;
+    let status_code: u16 = header_str[0..3]
+        .trim()
+        .parse()
+        .map_err(|_| format!("Kode status Livestatus tidak valid: {header_str}"))?;
+    let content_len: usize = header_str[4..15]
+        .trim()
+        .parse()
+        .map_err(|_| format!("Panjang respons Livestatus tidak valid: {header_str}"))?;
+    if content_len > MAX_LIVESTATUS_RESPONSE_BYTES {
+        return Err(format!(
+            "Ukuran respons Livestatus melebihi batas aman 64 MiB ({content_len} byte)"
+        ));
+    }
+    Ok((status_code, content_len))
+}
+
 /// Execute a raw LQL query against Checkmk's local Livestatus Unix socket (`fixed16` framing)
 /// and return the raw JSON payload string.
 #[cfg(unix)]
-pub fn query_livestatus_raw(socket_path: &Path, lql: &str, timeout_sec: u64) -> Result<String, String> {
+pub fn query_livestatus_raw(
+    socket_path: &Path,
+    lql: &str,
+    timeout_sec: u64,
+) -> Result<String, String> {
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
 
@@ -23,7 +51,10 @@ pub fn query_livestatus_raw(socket_path: &Path, lql: &str, timeout_sec: u64) -> 
         ));
     }
 
-    let full_query = format!("{}\nOutputFormat: json\nResponseHeader: fixed16\n\n", lql.trim());
+    let full_query = format!(
+        "{}\nOutputFormat: json\nResponseHeader: fixed16\n\n",
+        lql.trim()
+    );
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("Gagal terhubung ke Livestatus socket: {e}"))?;
     let timeout = Some(Duration::from_secs(timeout_sec.max(3)));
@@ -40,16 +71,7 @@ pub fn query_livestatus_raw(socket_path: &Path, lql: &str, timeout_sec: u64) -> 
         .read_exact(&mut header)
         .map_err(|e| format!("Gagal membaca header fixed16 Livestatus: {e}"))?;
 
-    let header_str = std::str::from_utf8(&header)
-        .map_err(|_| "Header Livestatus bukan ASCII valid".to_string())?;
-    let status_code: u16 = header_str[0..3]
-        .trim()
-        .parse()
-        .map_err(|_| format!("Kode status Livestatus tidak valid: {header_str}"))?;
-    let content_len: usize = header_str[4..15]
-        .trim()
-        .parse()
-        .map_err(|_| format!("Panjang respons Livestatus tidak valid: {header_str}"))?;
+    let (status_code, content_len) = parse_fixed16_header(&header)?;
 
     let mut body = vec![0u8; content_len];
     stream
@@ -69,7 +91,11 @@ pub fn query_livestatus_raw(socket_path: &Path, lql: &str, timeout_sec: u64) -> 
 }
 
 #[cfg(not(unix))]
-pub fn query_livestatus_raw(socket_path: &Path, _lql: &str, _timeout_sec: u64) -> Result<String, String> {
+pub fn query_livestatus_raw(
+    socket_path: &Path,
+    _lql: &str,
+    _timeout_sec: u64,
+) -> Result<String, String> {
     Err(format!(
         "Livestatus Unix Socket ({}) hanya tersedia saat dijalankan di server Linux/OMD Checkmk.",
         socket_path.display()
@@ -167,7 +193,8 @@ fn parse_scalar_as_string(b: &[u8], i: &mut usize) -> String {
         }
         _ => {
             let start = *i;
-            while *i < b.len() && !matches!(b[*i], b',' | b']' | b'}' | b' ' | b'\r' | b'\n' | b'\t')
+            while *i < b.len()
+                && !matches!(b[*i], b',' | b']' | b'}' | b' ' | b'\r' | b'\n' | b'\t')
             {
                 *i += 1;
             }
@@ -234,6 +261,9 @@ pub fn json_escape(s: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -250,12 +280,24 @@ mod tests {
 
     #[test]
     fn parses_livestatus_2d_json_correctly() {
-        let raw = r#"[["host-a","10.0.0.1",0,"OK - rta 1.2ms\nline2"],["host-b","10.0.0.2",2,null]]"#;
+        let raw =
+            r#"[["host-a","10.0.0.1",0,"OK - rta 1.2ms\nline2"],["host-b","10.0.0.2",2,null]]"#;
         let rows = parse_json_2d_table(raw);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], "host-a");
         assert_eq!(rows[0][2], "0");
         assert_eq!(rows[0][3], "OK - rta 1.2ms\nline2");
         assert_eq!(rows[1][3], "");
+    }
+
+    #[test]
+    fn rejects_oversized_fixed16_and_escapes_html_chars() {
+        assert!(parse_fixed16_header(b"200         128\n").is_ok());
+        assert!(parse_fixed16_header(b"200   100000000\n").is_err());
+        let esc = json_escape("\"</script><script>alert(1)&");
+        assert!(!esc.contains('<'));
+        assert!(!esc.contains('>'));
+        assert!(!esc.contains('&'));
+        assert!(esc.contains("\\u003c/script\\u003e"));
     }
 }

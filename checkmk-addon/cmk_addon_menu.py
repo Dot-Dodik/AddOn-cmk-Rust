@@ -69,7 +69,14 @@ def _resolve_noc_url(site: str) -> str:
 
 try:
     import cmk.gui.view_renderer as _vr
-    from cmk.gui.page_menu_entry import PageMenuEntry, make_external_link
+    try:
+        from cmk.gui.page_menu_entry import PageMenuEntry, make_external_link
+    except ImportError:
+        from cmk.gui.page_menu import PageMenuEntry  # type: ignore[no-redef]
+        try:
+            from cmk.gui.page_menu import make_external_link  # type: ignore[no-redef]
+        except ImportError:
+            from cmk.gui.page_menu_entry import make_external_link  # type: ignore[no-redef]
     from cmk.gui.type_defs import StaticIcon, IconNames
     from cmk.gui.http import request
     from cmk.gui.i18n import _
@@ -101,7 +108,11 @@ except Exception:
 
 try:
     from cmk.gui.main_menu import main_menu_registry
-    from cmk.gui.main_menu_types import MainMenu, MainMenuTopic, MainMenuItem, RenderTopics
+    from cmk.gui.main_menu_types import MainMenu, MainMenuTopic, MainMenuItem
+    try:
+        from cmk.gui.main_menu_types import RenderTopics
+    except ImportError:
+        RenderTopics = None
     from cmk.gui.type_defs import StaticIcon, IconNames
     from cmk.gui.i18n import _
 
@@ -155,78 +166,98 @@ try:
     )
     icon_noc_item = _pick_icon(["main_dashboards", "dashboards", "main_monitoring", "icons"])
 
+    def _build_main_menu(name, title, icon, sort_index, topics_fn, info_line_fn, onopen):
+        fields = getattr(MainMenu, "_fields", ())
+        if RenderTopics is not None and ("action" in fields or not fields):
+            return MainMenu(
+                name=name,
+                title=title,
+                icon=icon,
+                sort_index=sort_index,
+                action=RenderTopics(
+                    topics=topics_fn,
+                    info_line=info_line_fn,
+                ),
+                onopen=onopen,
+            )
+        return MainMenu(
+            name=name,
+            title=title,
+            icon=icon,
+            sort_index=sort_index,
+            topics=topics_fn,
+            info_line=info_line_fn,
+            onopen=onopen,
+        )
+
     main_menu_registry.register(
-        MainMenu(
+        _build_main_menu(
             name="cmk_excel_exporter",
             title=_("Excel Exporter"),
             icon=icon_excel_sidebar,
             sort_index=18,
-            action=RenderTopics(
-                topics=lambda _perms: [
-                    MainMenuTopic(
-                        name="excel_tools",
-                        title=_("Checkmk Excel & SLA Exporter (Rust)"),
-                        icon=icon_excel_item,
-                        entries=[
-                            MainMenuItem(
-                                name="open_excel_portal",
-                                title=_("Buka Portal Excel & SLA Exporter (.xlsx)"),
-                                url=f"/{_site}/cmk_excel",
-                                target="main",
-                                sort_index=10,
-                                icon=icon_excel_item,
-                            ),
-                            MainMenuItem(
-                                name="open_excel_new_tab",
-                                title=_("Buka Portal Exporter di Tab Baru"),
-                                url=f"/{_site}/cmk_excel",
-                                target="_blank",
-                                sort_index=20,
-                                icon=icon_excel_item,
-                            ),
-                        ],
-                    )
-                ],
-                info_line=lambda: "Rust Static OOXML & RRD Exporter",
-            ),
+            topics_fn=lambda _perms: [
+                MainMenuTopic(
+                    name="excel_tools",
+                    title=_("Checkmk Excel & SLA Exporter (Rust)"),
+                    icon=icon_excel_item,
+                    entries=[
+                        MainMenuItem(
+                            name="open_excel_portal",
+                            title=_("Buka Portal Excel & SLA Exporter (.xlsx)"),
+                            url=f"/{_site}/cmk_excel",
+                            target="main",
+                            sort_index=10,
+                            icon=icon_excel_item,
+                        ),
+                        MainMenuItem(
+                            name="open_excel_new_tab",
+                            title=_("Buka Portal Exporter di Tab Baru"),
+                            url=f"/{_site}/cmk_excel",
+                            target="_blank",
+                            sort_index=20,
+                            icon=icon_excel_item,
+                        ),
+                    ],
+                )
+            ],
+            info_line_fn=lambda: "Rust Static OOXML & RRD Exporter",
             onopen='cmk.popup_menu.main_menu_reset_default_expansion("cmk_excel_exporter");',
         )
     )
 
     main_menu_registry.register(
-        MainMenu(
+        _build_main_menu(
             name="cmk_noc_center",
             title=_("NOC Command Center"),
             icon=icon_noc_sidebar,
             sort_index=19,
-            action=RenderTopics(
-                topics=lambda _perms: [
-                    MainMenuTopic(
-                        name="noc_tools",
-                        title=_("Real-Time NOC Operations (Rust)"),
-                        icon=icon_noc_item,
-                        entries=[
-                            MainMenuItem(
-                                name="open_noc_dashboard",
-                                title=_("Buka NOC Command Center Dashboard"),
-                                url=_resolve_noc_url(_site),
-                                target="main",
-                                sort_index=10,
-                                icon=icon_noc_item,
-                            ),
-                            MainMenuItem(
-                                name="open_noc_new_tab",
-                                title=_("Buka NOC Dashboard di Tab Baru"),
-                                url=_resolve_noc_url(_site),
-                                target="_blank",
-                                sort_index=20,
-                                icon=icon_noc_item,
-                            ),
-                        ],
-                    )
-                ],
-                info_line=lambda: "Rust Axum Telemetry & Incident Engine",
-            ),
+            topics_fn=lambda _perms: [
+                MainMenuTopic(
+                    name="noc_tools",
+                    title=_("Real-Time NOC Operations (Rust)"),
+                    icon=icon_noc_item,
+                    entries=[
+                        MainMenuItem(
+                            name="open_noc_dashboard",
+                            title=_("Buka NOC Command Center Dashboard"),
+                            url=_resolve_noc_url(_site),
+                            target="main",
+                            sort_index=10,
+                            icon=icon_noc_item,
+                        ),
+                        MainMenuItem(
+                            name="open_noc_new_tab",
+                            title=_("Buka NOC Dashboard di Tab Baru"),
+                            url=_resolve_noc_url(_site),
+                            target="_blank",
+                            sort_index=20,
+                            icon=icon_noc_item,
+                        ),
+                    ],
+                )
+            ],
+            info_line_fn=lambda: "Rust Axum Telemetry & Incident Engine",
             onopen='cmk.popup_menu.main_menu_reset_default_expansion("cmk_noc_center");',
         )
     )

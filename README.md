@@ -161,3 +161,70 @@ Endpoint *healthcheck* dapat diperiksa kapan saja di:
 ```bash
 curl http://127.0.0.1:3010/api/healthz
 ```
+
+---
+
+## Troubleshooting & Optimasi Produksi (Checkmk 2.5 & Multi-Host)
+
+Bagian ini merangkum solusi langsung untuk kendala lapangan yang umum ditemui saat instalasi di **Checkmk 2.5.x** maupun server dengan jumlah host besar (`100+` host).
+
+### 1. Iframe NOC Terblokir (`"This content is blocked"`) di Sidebar Checkmk 2.5
+**Penyebab:**
+1. Default keamanan NOC (`:3010`) menyetel `CSP_FRAME_ANCESTORS='self'`.
+2. **Checkmk 2.5** mengirim header `Content-Security-Policy: default-src 'self' ...` sehingga browser memblokir iframe lintas-port (`:3010`), sementara Excel Exporter (`/cmk/cmk_excel`) tetap aman karena satu origin dengan Checkmk.
+
+**Solusi:**
+1. Izinkan origin Checkmk di file `.env` NOC, lalu jalankan ulang container:
+   ```bash
+   sed -i '/^CSP_FRAME_ANCESTORS=/d' .env 2>/dev/null
+   echo "CSP_FRAME_ANCESTORS=\"'self' http://<IP-SERVER>:<PORT-CMK>\"" >> .env
+   docker compose up -d --no-build
+   ```
+2. Tambahkan izin `frame-src` di Apache Checkmk menggunakan file berawalan **`zzz_`** (agar dieksekusi **setelah** `security.conf`) dan direktif `Header edit` (tanpa kata `always`):
+   ```bash
+   docker exec -u root checkmk bash -c 'printf "<Location \"/cmk\">\n  Header edit Content-Security-Policy \"^(default-src[^;]*;)\" \"\$1 frame-src '\''self'\'' http://<IP-SERVER>:3010;\"\n</Location>\n" > /omd/sites/cmk/etc/apache/conf.d/zzz_cmk_noc_csp.conf && chown cmk:cmk /omd/sites/cmk/etc/apache/conf.d/zzz_cmk_noc_csp.conf && su - cmk -c "omd restart apache"'
+   ```
+3. Tekan **`Ctrl + F5`** di browser Checkmk.
+
+---
+
+### 2. Latensi NOC Tinggi (`API > 1000ms`) -> Optimasi ke Direct Livestatus (`SOCKET < 80ms`)
+**Penyebab:**
+Jika badge NOC menampilkan **`LIVE (CMK • API 1500ms)`**, artinya NOC sedang *fallback* ke REST API Python. Selain itu, di Checkmk 2.5 opsi `LIVESTATUS_TCP_TLS` aktif secara default (`stunnel`), sehingga koneksi Livestatus TCP polos terkena timeout.
+
+**Solusi (Internal Docker Network — port `6557` tidak dibuka ke LAN):**
+```bash
+# 1. Hubungkan container checkmk ke network Docker Compose NOC (cek nama network via: docker network ls)
+docker network connect <NAMA_NETWORK_NOC> checkmk 2>/dev/null || true
+
+# 2. Aktifkan Livestatus TCP tanpa TLS di dalam container Checkmk
+docker exec -u cmk checkmk bash -c 'omd stop && omd config set LIVESTATUS_TCP on && omd config set LIVESTATUS_TCP_TLS off && omd start'
+
+# 3. Arahkan NOC ke Direct Livestatus internal & recreate container
+sed -i '/^CMK_LIVESTATUS_ADDR=/d;/^CMK_LIVESTATUS_PORT=/d' .env 2>/dev/null
+printf 'CMK_LIVESTATUS_ADDR=checkmk\nCMK_LIVESTATUS_PORT=6557\n' >> .env
+docker compose up -d --no-build
+```
+*(Tips: Di modal **Koneksi Checkmk** pada NOC, Anda juga bisa mengisi **Checkmk Server URL** dengan `http://checkmk:5000` agar verifikasi REST API berjalan langsung container-ke-container tanpa melewati loopback IP LAN.)*
+
+---
+
+### 3. Server Checkmk Sangat Lambat / Load CPU Tinggi (`> 50`) & REST API Timeout
+**Penyebab:**
+Pada Checkmk Community/Raw, file `/omd/sites/cmk/etc/nagios/nagios.d/timing.cfg` menyetel `max_concurrent_checks=0` (*unlimited*). Pada server 4 core dengan `100+` host, ratusan proses `python3 host_checks` dapat berjalan bersamaan hingga Load Average tembus `100+` dan REST API Checkmk gagal merespons (`error sending request`).
+
+**Solusi:**
+Buat override berawalan **`zzz-`** (wajib setelah huruf `t` pada `timing.cfg` agar tidak tertimpa balik ke `0`), lalu restart Nagios:
+```bash
+# Ideal: ~1.5x jumlah core CPU (misal 6 untuk 4 core, 12 untuk 8 core)
+docker exec -u cmk checkmk bash -c 'echo "max_concurrent_checks=6" > ~/etc/nagios/nagios.d/zzz-limit-concurrency.cfg && omd restart nagios'
+```
+
+---
+
+### 4. Ikon Sidebar Belum Muncul Setelah Instalasi
+Periksa log hook menu di dalam container Checkmk:
+```bash
+docker exec checkmk bash -c 'cat /omd/sites/cmk/var/log/cmk_rust_addon.log 2>/dev/null || echo "LOG BERSIH (0 ERROR)"'
+```
+Pastikan Anda memakai versi terbaru `checkmk-addon/cmk_addon_menu.py` yang sudah otomatis mendeteksi API **Checkmk 2.3, 2.4, dan 2.5**, lalu tekan **`Ctrl + F5`** di browser setelah `omd restart apache`.

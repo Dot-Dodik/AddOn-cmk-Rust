@@ -34,6 +34,10 @@ pub struct RrdMatrixResult {
     pub timestamps: Vec<i64>,
     pub series: Vec<RrdSeries>,
     pub loss_events: Vec<LossEvent>,
+    /// Jumlah target RRD yang dilihat sebelum batas max_series (EXP-03).
+    pub series_targets_seen: usize,
+    /// True bila ada target yang tidak diproses karena mencapai max_series.
+    pub series_truncated: bool,
 }
 
 pub fn sanitize_host_dir_name(name: &str) -> Option<String> {
@@ -72,7 +76,7 @@ pub fn classify_metric(metric_name: &str, label: &str, unit: &str) -> &'static s
 
 /// Choose bucket step so 7-day queries keep native 5-min (~300s, ~1000-2000 rows) precision,
 /// while multi-month/year queries stay bounded around ~1,200 rows.
-fn choose_bucket_step(span_sec: i64) -> i64 {
+pub fn choose_bucket_step(span_sec: i64) -> i64 {
     if span_sec <= 6 * 3_600 {
         60
     } else if span_sec <= 14 * 86_400 {
@@ -83,6 +87,26 @@ fn choose_bucket_step(span_sec: i64) -> i64 {
         7_200
     } else {
         43_200
+    }
+}
+
+/// Wrapper publik agar main.rs bisa menampilkan bucket step di sheet Cara Baca (EXP-03).
+pub fn bucket_step_for_span(span_sec: i64) -> i64 {
+    choose_bucket_step(span_sec)
+}
+
+/// Label manusiawi untuk bucket step, mis. 300 -> "5 menit (300 detik)".
+pub fn bucket_step_label(step_sec: i64) -> String {
+    match step_sec {
+        60 => "1 menit (60 detik)".to_string(),
+        300 => "5 menit (300 detik)".to_string(),
+        1_800 => "30 menit (1800 detik)".to_string(),
+        7_200 => "2 jam (7200 detik)".to_string(),
+        43_200 => "12 jam (43200 detik)".to_string(),
+        s if s < 60 => format!("{s} detik"),
+        s if s < 3_600 => format!("{} menit ({} detik)", s / 60, s),
+        s if s < 86_400 => format!("{} jam ({} detik)", s / 3_600, s),
+        s => format!("{} hari ({} detik)", s / 86_400, s),
     }
 }
 
@@ -338,11 +362,15 @@ pub fn build_rrd_matrix(
     let mut all_ts = BTreeSet::new();
     let mut series_list = Vec::new();
     let mut loss_events = Vec::new();
+    let mut series_targets_seen = 0usize;
+    let mut series_truncated = false;
 
     'outer: for host in hosts {
         let targets = collect_host_rrd_targets(perfdata_dir, host, exact_service, service_filter);
         for (rrd_path, svc_desc, display_name, label, mut unit) in targets {
+            series_targets_seen += 1;
             if series_list.len() >= max_series {
+                series_truncated = true;
                 break 'outer;
             }
             let (avg_rows, sample_count) =
@@ -440,6 +468,8 @@ pub fn build_rrd_matrix(
         timestamps: all_ts.into_iter().collect(),
         series: series_list,
         loss_events,
+        series_targets_seen,
+        series_truncated,
     }
 }
 

@@ -3,9 +3,10 @@ mod rrd;
 mod xlsx;
 
 use crate::livestatus::{clean_lql_val, json_escape, parse_json_2d_table, query_livestatus_raw};
-use crate::rrd::{build_rrd_matrix, RrdSeries};
+use crate::rrd::{build_rrd_matrix, bucket_step_for_span, bucket_step_label, RrdSeries};
 use crate::xlsx::{
-    build_xlsx_bytes, col_index_to_letter, CellVal, ChartSeriesRef, NativeLineChartSpec, Worksheet,
+    build_xlsx_bytes, col_index_to_letter, percent_style_for, CellVal, ChartSeriesRef,
+    NativeLineChartSpec, Worksheet,
 };
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -167,7 +168,7 @@ fn handle_compare_json(
         .unwrap_or_default();
     let primary_only = params.get("primary").map(|s| s != "0").unwrap_or(true);
 
-    let target_hosts = resolve_target_hosts(live_socket, host_param, "")?;
+    let (target_hosts, _) = resolve_target_hosts(live_socket, host_param, "")?;
     let mut matrix = build_rrd_matrix(
         rrdtool_bin,
         perfdata_dir,
@@ -343,26 +344,18 @@ fn handle_download(
                 continue;
             }
             let (st_txt, st_style) = service_state_label(&r[2]);
-            let lc = r[5]
-                .parse::<i64>()
-                .ok()
-                .filter(|&t| t > 0)
-                .map(|t| format_ts_hms(t, tz_off))
-                .unwrap_or_else(|| "-".into());
-            let lsc = r[6]
-                .parse::<i64>()
-                .ok()
-                .filter(|&t| t > 0)
-                .map(|t| format_ts_hms(t, tz_off))
-                .unwrap_or_else(|| "-".into());
+            // EXP-01: Last Check / Last State Change sebagai tanggal Excel,
+            // bukan teks, agar bisa di-sort dan di-filter per hari.
+            let lc = date_cell(r[5].parse::<i64>().unwrap_or(0), tz_off);
+            let lsc = date_cell(r[6].parse::<i64>().unwrap_or(0), tz_off);
             live_svc_rows.push(vec![
                 CellVal::Text(r[0].clone()),
                 CellVal::Text(r[1].clone()),
                 CellVal::StyledText(st_txt.into(), st_style),
                 CellVal::Text(r[3].clone()),
                 CellVal::Text(r[4].clone()),
-                CellVal::Text(lc),
-                CellVal::Text(lsc),
+                lc,
+                lsc,
                 CellVal::Text(r[7].clone()),
             ]);
         }
@@ -416,17 +409,18 @@ fn handle_download(
                     up_pct,
                     vec![
                         CellVal::Text(r[0].clone()),
-                        CellVal::StyledNum(up_pct, st),
+                        // EXP-01: persen disimpan 0-1, tampil 0.00%.
+                        CellVal::StyledPercent(pct_to_frac(up_pct), percent_style_for(st)),
                         if down_pct > 0.0 {
-                            CellVal::StyledNum(down_pct, 4)
+                            CellVal::StyledPercent(pct_to_frac(down_pct), 9)
                         } else {
-                            CellVal::Num(0.0)
+                            CellVal::Percent(0.0)
                         },
-                        CellVal::Num(unreach_pct),
-                        CellVal::Num(round2(dur_up / 3600.0)),
-                        CellVal::Num(round2(dur_down / 3600.0)),
-                        CellVal::Num(round2(dur_unreach / 3600.0)),
-                        CellVal::Num(round2(dur_unmon / 3600.0)),
+                        CellVal::Percent(pct_to_frac(unreach_pct)),
+                        CellVal::Num2(round2(dur_up / 3600.0)),
+                        CellVal::Num2(round2(dur_down / 3600.0)),
+                        CellVal::Num2(round2(dur_unreach / 3600.0)),
+                        CellVal::Num2(round2(dur_unmon / 3600.0)),
                     ],
                 ));
             }
@@ -482,21 +476,22 @@ fn handle_download(
                     vec![
                         CellVal::Text(r[0].clone()),
                         CellVal::Text(r[1].clone()),
-                        CellVal::StyledNum(ok_pct, st),
+                        // EXP-01: persen disimpan 0-1, tampil 0.00%.
+                        CellVal::StyledPercent(pct_to_frac(ok_pct), percent_style_for(st)),
                         if warn_pct > 0.0 {
-                            CellVal::StyledNum(warn_pct, 3)
+                            CellVal::StyledPercent(pct_to_frac(warn_pct), 8)
                         } else {
-                            CellVal::Num(0.0)
+                            CellVal::Percent(0.0)
                         },
                         if crit_pct > 0.0 {
-                            CellVal::StyledNum(crit_pct, 4)
+                            CellVal::StyledPercent(pct_to_frac(crit_pct), 9)
                         } else {
-                            CellVal::Num(0.0)
+                            CellVal::Percent(0.0)
                         },
-                        CellVal::Num(unkn_pct),
-                        CellVal::Num(round2(d_ok / 3600.0)),
-                        CellVal::Num(round2(d_crit / 3600.0)),
-                        CellVal::Num(round2(d_unmon / 3600.0)),
+                        CellVal::Percent(pct_to_frac(unkn_pct)),
+                        CellVal::Num2(round2(d_ok / 3600.0)),
+                        CellVal::Num2(round2(d_crit / 3600.0)),
+                        CellVal::Num2(round2(d_unmon / 3600.0)),
                     ],
                 ));
             }
@@ -538,7 +533,8 @@ fn handle_download(
                     service_state_label(&r[4])
                 };
                 alert_rows.push(vec![
-                    CellVal::Text(format_ts_hms(ts, tz_off)),
+                    // EXP-01: kolom Waktu sebagai tanggal Excel.
+                    date_cell(ts, tz_off),
                     CellVal::Text(ev_type.clone()),
                     CellVal::StyledText(st_lbl.into(), st_idx),
                     CellVal::Text(r[2].clone()),
@@ -565,8 +561,13 @@ fn handle_download(
                 .collect()
         })
         .unwrap_or_default();
+    // EXP-03: jumlah host yang diminta vs diproses (untuk peringatan pemotongan).
+    let mut rrd_host_total = 0usize;
+    let mut rrd_host_count = 0usize;
     let mut rrd_matrix = if need_rrd {
-        let target_hosts = resolve_target_hosts(live_socket, &exact_host, &host_regex)?;
+        let (target_hosts, total_hosts) = resolve_target_hosts(live_socket, &exact_host, &host_regex)?;
+        rrd_host_total = total_hosts;
+        rrd_host_count = target_hosts.len();
         build_rrd_matrix(
             rrdtool_bin,
             perfdata_dir,
@@ -623,7 +624,140 @@ fn handle_download(
         "Semua Service".into()
     };
 
+    // EXP-03: catatan pemotongan, dihitung sekali di sini agar sheet Ringkasan
+    // dan Cara Baca memakai angka yang sama.
+    let bucket_step = bucket_step_for_span(end - start);
+    let bucket_label = bucket_step_label(bucket_step);
+    let tz_label = tz_label_string(tz_off);
+    let host_trunc_note = if rrd_host_total > rrd_host_count {
+        format!(
+            "{} dari {} host — TERPOTONG, batas 25 host (resolve_target_hosts)",
+            rrd_host_count, rrd_host_total
+        )
+    } else if need_rrd {
+        format!("{rrd_host_count} dari {rrd_host_total} host — lengkap")
+    } else {
+        "Tidak dipakai (RRD tidak disertakan)".to_string()
+    };
+    let series_trunc_note = if rrd_matrix.series_truncated {
+        format!(
+            "{} target dilihat, {} seri diproses (batas 45), {} ditampilkan di Data Grafik (batas 30) — TERPOTONG",
+            rrd_matrix.series_targets_seen,
+            rrd_matrix.series.len(),
+            matrix_series.len()
+        )
+    } else {
+        format!(
+            "{} target dilihat, {} seri diproses, {} ditampilkan di Data Grafik",
+            rrd_matrix.series_targets_seen,
+            rrd_matrix.series.len(),
+            matrix_series.len()
+        )
+    };
+    let loss_trunc_note = if rrd_matrix.loss_events.len() > 5000 {
+        format!(
+            "{} kejadian, 5000 ditampilkan di Log Packet Loss — TERPOTONG",
+            rrd_matrix.loss_events.len()
+        )
+    } else {
+        format!("{} kejadian", rrd_matrix.loss_events.len())
+    };
+    let alert_trunc_note = if alert_rows.len() >= 15000 {
+        "15000+ baris (Limit LQL 15000) — kemungkinan TERPOTONG".to_string()
+    } else {
+        format!("{} baris (Limit LQL 15000)", alert_rows.len())
+    };
+    let chart_trunc_note = if chart_specs.len() >= 8 {
+        "8 chart (batas 8 chart) — seri tambahan di luar 8 chart tidak digambar".to_string()
+    } else {
+        format!("{} chart (batas 8 chart)", chart_specs.len())
+    };
+
     let mut sheets: Vec<Worksheet> = Vec::new();
+
+    // Sheet 0 (EXP-03): Cara Baca — selalu sheet pertama saat scope=full.
+    if scope == "full" {
+        sheets.push(Worksheet {
+            name: "Cara Baca".into(),
+            rows: vec![
+                vec![
+                    CellVal::Text("Parameter".into()),
+                    CellVal::Text("Nilai".into()),
+                    CellVal::Text("Keterangan".into()),
+                ],
+                vec![
+                    CellVal::Text("Periode Histori".into()),
+                    CellVal::Text(format!("{start_label} s/d {end_label}")),
+                    CellVal::Text(duration_label.clone()),
+                ],
+                vec![
+                    CellVal::Text("Zona Waktu".into()),
+                    CellVal::Text(tz_label.clone()),
+                    CellVal::Text("Semua tanggal di file ini memakai zona waktu server ini.".into()),
+                ],
+                vec![
+                    CellVal::Text("Bucket Step RRD".into()),
+                    CellVal::Text(bucket_label.clone()),
+                    CellVal::Text("Data RRD di-agregasi per bucket ini; rentang makin panjang, bucket makin besar.".into()),
+                ],
+                vec![
+                    CellVal::Text("Min / Avg / Peak / Last".into()),
+                    CellVal::Text("Min = nilai terkecil; Avg = rata-rata AVERAGE per bucket; Peak = nilai MAX per bucket (bukan nilai sesaat); Last = nilai terakhir.".into()),
+                    CellVal::Text("Avg dari `rrdtool fetch AVERAGE`, Peak dari `rrdtool fetch MAX` pada bucket yang sama.".into()),
+                ],
+                vec![
+                    CellVal::Text("Threshold SLA Host".into()),
+                    CellVal::Text("OK jika UP >= 99.5%, WARN jika >= 98%, selain itu CRIT.".into()),
+                    CellVal::Text("Warna hijau/kuning/merah mengikuti threshold ini.".into()),
+                ],
+                vec![
+                    CellVal::Text("Threshold SLA Service".into()),
+                    CellVal::Text("OK jika OK >= 99%, WARN jika >= 95%, selain itu CRIT.".into()),
+                    CellVal::Text("Berbeda dengan SLA Host — sengaja, sesuai kode aslinya.".into()),
+                ],
+                vec![
+                    CellVal::Text("Sel Kosong".into()),
+                    CellVal::Text("Tidak ada data / perangkat offline pada timestamp itu — BUKAN nol.".into()),
+                    CellVal::Text("Grafik native Excel memutus garis pada sel kosong (dispBlanksAs=gap).".into()),
+                ],
+                vec![
+                    CellVal::Text("Warna Status".into()),
+                    CellVal::Text("OK hijau, WARN kuning, CRIT merah, UNKNOWN abu-abu.".into()),
+                    CellVal::Text("UNKNOWN kini punya warna sendiri, tidak lagi sama dengan WARN.".into()),
+                ],
+                vec![
+                    CellVal::Text("Host untuk RRD".into()),
+                    CellVal::Text(host_trunc_note.clone()),
+                    CellVal::Text("Batas 25 host per export.".into()),
+                ],
+                vec![
+                    CellVal::Text("Seri RRD".into()),
+                    CellVal::Text(series_trunc_note.clone()),
+                    CellVal::Text("Batas 45 seri saat download, 30 seri di sheet Data Grafik.".into()),
+                ],
+                vec![
+                    CellVal::Text("Chart".into()),
+                    CellVal::Text(chart_trunc_note.clone()),
+                    CellVal::Text("Maks. 8 chart; tiap chart loss/latency maks. 8 seri, general maks. 6 seri per grup.".into()),
+                ],
+                vec![
+                    CellVal::Text("Kejadian Packet Loss".into()),
+                    CellVal::Text(loss_trunc_note.clone()),
+                    CellVal::Text("Sheet Log Packet Loss menampilkan maks. 5000 kejadian.".into()),
+                ],
+                vec![
+                    CellVal::Text("Riwayat Alert".into()),
+                    CellVal::Text(alert_trunc_note.clone()),
+                    CellVal::Text("Hanya alert HARD (state_type=HARD, class=1).".into()),
+                ],
+                vec![
+                    CellVal::Text("Cara Membaca Sheet".into()),
+                    CellVal::Text("Baris header dibekukan (freeze panes) dan tiap sheet punya AutoFilter — klik panah di header untuk menyaring.".into()),
+                    CellVal::Text("Kolom Waktu adalah tanggal Excel asli, bisa di-sort dan di-filter per hari.".into()),
+                ],
+            ],
+        });
+    }
 
     // Sheet 1: Ringkasan SLA
     if scope == "full" {
@@ -667,7 +801,7 @@ fn handle_download(
                 ],
                 vec![
                     CellVal::Text("Waktu Generate".into()),
-                    CellVal::Text(format_ts_hms(now, tz_off)),
+                    date_cell(now, tz_off),
                     CellVal::Text("Waktu lokal server".into()),
                 ],
                 vec![
@@ -682,7 +816,10 @@ fn handle_download(
                 ],
                 vec![
                     CellVal::Text("Rata-rata SLA Host (%)".into()),
-                    CellVal::StyledNum(avg_host_sla, if avg_host_sla >= 99.0 { 2 } else { 3 }),
+                    CellVal::StyledPercent(
+                        pct_to_frac(avg_host_sla),
+                        percent_style_for(if avg_host_sla >= 99.0 { 2 } else { 3 }),
+                    ),
                     CellVal::Text("Persentase UP rata-rata".into()),
                 ],
                 vec![
@@ -692,7 +829,10 @@ fn handle_download(
                 ],
                 vec![
                     CellVal::Text("Rata-rata SLA Service (%)".into()),
-                    CellVal::StyledNum(avg_svc_sla, if avg_svc_sla >= 99.0 { 2 } else { 3 }),
+                    CellVal::StyledPercent(
+                        pct_to_frac(avg_svc_sla),
+                        percent_style_for(if avg_svc_sla >= 99.0 { 2 } else { 3 }),
+                    ),
                     CellVal::Text("Persentase OK rata-rata".into()),
                 ],
                 vec![
@@ -716,6 +856,26 @@ fn handle_download(
                     CellVal::Text("Grafik Native Excel".into()),
                     CellVal::Num(chart_specs.len() as f64),
                     CellVal::Text("Jumlah chart otomatis di sheet Grafik Metrik".into()),
+                ],
+                vec![
+                    CellVal::Text("Host untuk RRD".into()),
+                    CellVal::Text(host_trunc_note.clone()),
+                    CellVal::Text("Batas 25 host per export".into()),
+                ],
+                vec![
+                    CellVal::Text("Seri RRD".into()),
+                    CellVal::Text(series_trunc_note.clone()),
+                    CellVal::Text("Batas 45 seri download, 30 seri di Data Grafik".into()),
+                ],
+                vec![
+                    CellVal::Text("Kejadian Packet Loss".into()),
+                    CellVal::Text(loss_trunc_note.clone()),
+                    CellVal::Text("Sheet Log Packet Loss maks. 5000 kejadian".into()),
+                ],
+                vec![
+                    CellVal::Text("Riwayat Alert".into()),
+                    CellVal::Text(alert_trunc_note.clone()),
+                    CellVal::Text("Hanya alert HARD".into()),
                 ],
             ],
         });
@@ -856,7 +1016,9 @@ fn handle_download(
         }
         let mut rrd_rows = vec![hdr];
         for ts in &rrd_matrix.timestamps {
-            let mut row = vec![CellVal::Text(format_ts_hm(*ts, tz_off))];
+            // EXP-01: kolom Waktu sebagai tanggal Excel (serial), agar kategori
+            // chart (EXP-04) memakai date axis, bukan teks.
+            let mut row = vec![CellVal::Date(excel_serial(*ts, tz_off))];
             for s in matrix_series {
                 match s.points.get(ts) {
                     Some(&v) => row.push(CellVal::Num(v)),
@@ -901,11 +1063,12 @@ fn handle_download(
         for ev in rrd_matrix.loss_events.iter().take(5000) {
             let st = if ev.severity == "LOSS TINGGI" { 4 } else { 3 };
             loss_rows.push(vec![
-                CellVal::Text(format_ts_hm(ev.timestamp, tz_off)),
+                CellVal::Date(excel_serial(ev.timestamp, tz_off)),
                 CellVal::Text(ev.host.clone()),
                 CellVal::Text(ev.series_name.clone()),
-                CellVal::Num(ev.avg_loss),
-                CellVal::Num(ev.peak_loss),
+                // EXP-01: loss disimpan 0-1, tampil 0.00%.
+                CellVal::Percent(pct_to_frac(ev.avg_loss)),
+                CellVal::Percent(pct_to_frac(ev.peak_loss)),
                 CellVal::StyledText(ev.severity.clone(), st),
             ]);
         }
@@ -915,7 +1078,30 @@ fn handle_download(
         });
     }
 
-    // Sheet 9 Metadata: Grafik Metrik
+    // Sheet 9 Metadata: Grafik Metrik (EXP-04: satuan tiap chart ditulis di sini).
+    let chart_units = {
+        let mut units: Vec<String> = chart_specs
+            .iter()
+            .map(|c| c.unit.clone())
+            .filter(|u| !u.is_empty())
+            .collect();
+        units.sort();
+        units.dedup();
+        if units.is_empty() {
+            "-".to_string()
+        } else {
+            units.join(", ")
+        }
+    };
+    let chart_units_detail = if chart_specs.is_empty() {
+        "-".to_string()
+    } else {
+        chart_specs
+            .iter()
+            .map(|c| format!("{} [{}]", c.chart_title, if c.unit.is_empty() { "-" } else { &c.unit }))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
     let chart_ws_meta = Worksheet {
         name: "Grafik Metrik".into(),
         rows: vec![
@@ -925,6 +1111,7 @@ fn handle_download(
                 CellVal::Text("Periode Histori".into()),
                 CellVal::Text("Jumlah Titik Data".into()),
                 CellVal::Text("Sumber Data Grafik".into()),
+                CellVal::Text("Satuan Grafik".into()),
             ],
             vec![
                 CellVal::Text(target_host_label),
@@ -932,6 +1119,15 @@ fn handle_download(
                 CellVal::Text(format!("{start_label} s/d {end_label}")),
                 CellVal::Num(rrd_matrix.timestamps.len() as f64),
                 CellVal::Text("Sheet 'Data Grafik RRD' (angka pasti per timestamp)".into()),
+                CellVal::Text(chart_units.clone()),
+            ],
+            vec![
+                CellVal::Text("Daftar Chart & Satuan".into()),
+                CellVal::Text(chart_units_detail.clone()),
+                CellVal::Text("".into()),
+                CellVal::Text("".into()),
+                CellVal::Text("".into()),
+                CellVal::Text("".into()),
             ],
         ],
     };
@@ -988,39 +1184,66 @@ fn handle_download(
 }
 
 fn build_multi_charts(matrix_series: &[RrdSeries], last_row: usize) -> Vec<NativeLineChartSpec> {
+    // EXP-04: satu chart tidak boleh mencampur satuan berbeda.
+    // Loss dan latency dikelompokkan per satuan, general dikelompokkan
+    // per (host, 2 kata pertama service, satuan).
     let palette = [
         "10B981", "2563EB", "F59E0B", "EF4444", "8B5CF6", "06B6D4", "EC4899", "84CC16",
     ];
     let mut charts = Vec::new();
 
-    let mut loss_refs = Vec::new();
-    let mut lat_refs = Vec::new();
+    // (satuan, refs) — urutan kemunculan pertama dipertahankan.
+    let mut loss_groups: Vec<(String, Vec<ChartSeriesRef>)> = Vec::new();
+    let mut lat_groups: Vec<(String, Vec<ChartSeriesRef>)> = Vec::new();
     let mut general_groups: Vec<(String, Vec<(usize, &RrdSeries)>)> = Vec::new();
+
+    fn unit_or(unit: &str, fallback: &str) -> String {
+        if unit.trim().is_empty() { fallback.to_string() } else { unit.to_string() }
+    }
 
     for (idx, s) in matrix_series.iter().enumerate() {
         let col_letter = col_index_to_letter(idx + 1);
-        if s.kind == "loss" && loss_refs.len() < 8 {
-            loss_refs.push(ChartSeriesRef {
-                title: s.metric_display.clone(),
-                sheet_name: "Data Grafik RRD".into(),
-                col_letter,
-                row_start: 2,
-                row_end: last_row,
-                color_hex: palette[loss_refs.len() % palette.len()].into(),
-            });
+        let mk_ref = |count: usize| ChartSeriesRef {
+            title: s.metric_display.clone(),
+            sheet_name: "Data Grafik RRD".into(),
+            col_letter: col_letter.clone(),
+            row_start: 2,
+            row_end: last_row,
+            color_hex: palette[count % palette.len()].into(),
+        };
+        if s.kind == "loss" {
+            // Posisi grup dicari dulu (pinjaman imutabel selesai), baru grup
+            // dimutasi lewat indeks — pola ini aman untuk borrow checker.
+            let unit = unit_or(&s.unit, "%");
+            let pos = loss_groups.iter().position(|(u, _)| *u == unit);
+            let gi = match pos {
+                Some(i) => i,
+                None => {
+                    loss_groups.push((unit, Vec::new()));
+                    loss_groups.len() - 1
+                }
+            };
+            if loss_groups[gi].1.len() < 8 {
+                let n = loss_groups[gi].1.len();
+                loss_groups[gi].1.push(mk_ref(n));
+            }
         } else if s.kind == "latency"
             && !s.metric_display.ends_with("rtmax")
             && !s.metric_display.ends_with("rtmin")
-            && lat_refs.len() < 8
         {
-            lat_refs.push(ChartSeriesRef {
-                title: s.metric_display.clone(),
-                sheet_name: "Data Grafik RRD".into(),
-                col_letter,
-                row_start: 2,
-                row_end: last_row,
-                color_hex: palette[lat_refs.len() % palette.len()].into(),
-            });
+            let unit = unit_or(&s.unit, "ms");
+            let pos = lat_groups.iter().position(|(u, _)| *u == unit);
+            let gi = match pos {
+                Some(i) => i,
+                None => {
+                    lat_groups.push((unit, Vec::new()));
+                    lat_groups.len() - 1
+                }
+            };
+            if lat_groups[gi].1.len() < 8 {
+                let n = lat_groups[gi].1.len();
+                lat_groups[gi].1.push(mk_ref(n));
+            }
         } else if s.kind == "general" {
             let prefix = s
                 .service
@@ -1028,10 +1251,12 @@ fn build_multi_charts(matrix_series: &[RrdSeries], last_row: usize) -> Vec<Nativ
                 .take(2)
                 .collect::<Vec<_>>()
                 .join(" ");
+            let unit = unit_or(&s.unit, "-");
             let gkey = format!(
-                "{} — {}",
+                "{} — {} [{}]",
                 s.host,
-                if prefix.is_empty() { "Metrik" } else { &prefix }
+                if prefix.is_empty() { "Metrik" } else { &prefix },
+                unit
             );
             if let Some(g) = general_groups.iter_mut().find(|(k, _)| k == &gkey) {
                 if g.1.len() < 6 {
@@ -1043,30 +1268,47 @@ fn build_multi_charts(matrix_series: &[RrdSeries], last_row: usize) -> Vec<Nativ
         }
     }
 
-    if !loss_refs.is_empty() {
+    for (unit, refs) in loss_groups {
+        if charts.len() >= 8 {
+            break;
+        }
         charts.push(NativeLineChartSpec {
-            chart_title: "Perbandingan Packet Loss (%) — Semua Koneksi".into(),
+            chart_title: format!("Perbandingan Packet Loss ({unit}) — Semua Koneksi"),
             category_sheet: "Data Grafik RRD".into(),
             category_col: "A".into(),
             row_start: 2,
             row_end: last_row,
-            series: loss_refs,
+            unit: unit.clone(),
+            x_axis_title: "Waktu".into(),
+            y_axis_title: format!("Packet Loss ({unit})"),
+            series: refs,
         });
     }
-    if !lat_refs.is_empty() {
+    for (unit, refs) in lat_groups {
+        if charts.len() >= 8 {
+            break;
+        }
         charts.push(NativeLineChartSpec {
-            chart_title: "Perbandingan Latency / Response Time (ms) — Semua Koneksi".into(),
+            chart_title: format!("Perbandingan Latency / Response Time ({unit}) — Semua Koneksi"),
             category_sheet: "Data Grafik RRD".into(),
             category_col: "A".into(),
             row_start: 2,
             row_end: last_row,
-            series: lat_refs,
+            unit: unit.clone(),
+            x_axis_title: "Waktu".into(),
+            y_axis_title: format!("Latency ({unit})"),
+            series: refs,
         });
     }
     for (title, items) in general_groups {
         if charts.len() >= 8 {
             break;
         }
+        // Satuan grup general sudah ada di akhir judul "[unit]".
+        let unit = title
+            .rfind('[')
+            .and_then(|a| title.rfind(']').map(|b| title[a + 1..b].to_string()))
+            .unwrap_or_else(|| "-".to_string());
         let refs = items
             .iter()
             .enumerate()
@@ -1085,6 +1327,9 @@ fn build_multi_charts(matrix_series: &[RrdSeries], last_row: usize) -> Vec<Nativ
             category_col: "A".into(),
             row_start: 2,
             row_end: last_row,
+            unit: unit.clone(),
+            x_axis_title: "Waktu".into(),
+            y_axis_title: format!("Nilai ({unit})"),
             series: refs,
         });
     }
@@ -1104,6 +1349,17 @@ fn append_sheet_to_csv(csv: &mut String, sh: &Worksheet, sep: char) {
                     let s = format!("{n:.3}");
                     s.trim_end_matches('0').trim_end_matches('.').to_string()
                 }
+                // EXP-01: tanggal kembali ditulis "yyyy-mm-dd hh:mm:ss" (waktu
+                // lokal, karena serial sudah mengandung offset zona waktu),
+                // persen ditulis "99.50%" agar nilainya sama dengan di XLSX.
+                CellVal::Date(n) | CellVal::StyledDate(n, _) => {
+                    let ts_local = ((n - 25_569.0) * 86_400.0).round() as i64;
+                    csv_esc(&format_ts_hms(ts_local, 0), sep)
+                }
+                CellVal::Percent(n) | CellVal::StyledPercent(n, _) => {
+                    format!("{:.2}%", n * 100.0)
+                }
+                CellVal::Num2(n) => format!("{n:.2}"),
             })
             .collect();
         csv.push_str(&cells.join(&sep_s));
@@ -1131,13 +1387,15 @@ fn append_host_service_lql_filters(
     }
 }
 
+// EXP-03: mengembalikan (host yang diproses, total host yang cocok)
+// agar pemotongan take(25) bisa dilaporkan, bukan diam-diam.
 fn resolve_target_hosts(
     live_socket: &Path,
     exact_host: &str,
     host_regex: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, usize), String> {
     if !exact_host.trim().is_empty() {
-        return Ok(vec![exact_host.trim().to_string()]);
+        return Ok((vec![exact_host.trim().to_string()], 1));
     }
     let mut lql = String::from("GET hosts\nColumns: name");
     if !host_regex.trim().is_empty() {
@@ -1145,11 +1403,12 @@ fn resolve_target_hosts(
     }
     let raw = query_livestatus_raw(live_socket, &lql, 12)?;
     let rows = parse_json_2d_table(&raw);
-    Ok(rows
+    let all: Vec<String> = rows
         .into_iter()
         .filter_map(|r| r.into_iter().next())
-        .take(25)
-        .collect())
+        .collect();
+    let total = all.len();
+    Ok((all.into_iter().take(25).collect(), total))
 }
 
 fn service_state_label(code: &str) -> (&'static str, u32) {
@@ -1157,7 +1416,8 @@ fn service_state_label(code: &str) -> (&'static str, u32) {
         "0" => ("OK", 2),
         "1" => ("WARN", 3),
         "2" => ("CRIT", 4),
-        _ => ("UNKNOWN", 3),
+        // EXP-02: UNKNOWN memakai style 11 (abu-abu), bukan lagi WARN (3).
+        _ => ("UNKNOWN", 11),
     }
 }
 
@@ -1277,12 +1537,54 @@ fn sanitize_fn_slug(s: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
+// EXP-01: satu helper pembulatan untuk semua tempat (dulu round2/round3
+// tersebar dan CSV memakai format sendiri). round2/round3 dipertahankan
+// sebagai wrapper agar kode lama tidak berubah maknanya.
+fn round_places(v: f64, places: u32) -> f64 {
+    let m = 10f64.powi(places as i32);
+    (v * m).round() / m
+}
+
 fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    round_places(v, 2)
 }
 
 fn round3(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
+    round_places(v, 3)
+}
+
+/// Persen 0-100 -> pecahan 0-1 untuk CellVal::Percent (tampil 0.00%).
+fn pct_to_frac(pct_0_100: f64) -> f64 {
+    round_places(pct_0_100 / 100.0, 4)
+}
+
+/// Unix timestamp (+ offset zona waktu) -> serial tanggal Excel.
+/// Excel menghitung hari sejak 1899-12-30; 1970-01-01 = 25569.
+fn excel_serial(ts: i64, tz_off: i64) -> f64 {
+    ((ts + tz_off) as f64) / 86_400.0 + 25_569.0
+}
+
+/// Sel tanggal Excel, atau "-" (teks) bila timestamp tidak valid.
+fn date_cell(ts: i64, tz_off: i64) -> CellVal {
+    if ts > 0 {
+        CellVal::Date(excel_serial(ts, tz_off))
+    } else {
+        CellVal::Text("-".into())
+    }
+}
+
+/// Label zona waktu dari offset detik, mis. 25200 -> "WIB (UTC+07:00)".
+fn tz_label_string(tz_off: i64) -> String {
+    match tz_off {
+        25_200 => "WIB (UTC+07:00)".to_string(),
+        28_800 => "WITA (UTC+08:00)".to_string(),
+        32_400 => "WIT (UTC+09:00)".to_string(),
+        _ => {
+            let sign = if tz_off < 0 { '-' } else { '+' };
+            let a = tz_off.abs();
+            format!("UTC{}{:02}:{:02} (waktu lokal server)", sign, a / 3600, (a % 3600) / 60)
+        }
+    }
 }
 
 fn csv_esc(s: &str, sep: char) -> String {

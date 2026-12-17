@@ -1,12 +1,47 @@
 /// Zero-dependency Pure-Rust PKZIP (IEEE CRC-32) + ECMA-376 OOXML `.xlsx` & Multi-Chart DrawingML generator.
 
+// Style indices (must match cellXfs order in styles.xml below).
+// EXP-01: tanggal & persen adalah tipe Excel, bukan teks/angka biasa.
+// EXP-02: UNKNOWN punya style sendiri (11), tidak lagi disamakan dengan WARN (3).
+pub const STYLE_NORMAL: u32 = 0;
+pub const STYLE_HEADER: u32 = 1;
+pub const STYLE_OK: u32 = 2;
+pub const STYLE_WARN: u32 = 3;
+pub const STYLE_CRIT: u32 = 4;
+pub const STYLE_DATE: u32 = 5;
+pub const STYLE_PERCENT: u32 = 6;
+pub const STYLE_PERCENT_OK: u32 = 7;
+pub const STYLE_PERCENT_WARN: u32 = 8;
+pub const STYLE_PERCENT_CRIT: u32 = 9;
+pub const STYLE_NUM2: u32 = 10;
+pub const STYLE_UNKNOWN: u32 = 11;
+
+/// Map a 0-100 SLA status style (2=OK, 3=WARN, 4=CRIT) to the matching
+/// percent style (7/8/9). EXP-01.
+pub fn percent_style_for(status_style: u32) -> u32 {
+    match status_style {
+        2 => STYLE_PERCENT_OK,
+        3 => STYLE_PERCENT_WARN,
+        4 => STYLE_PERCENT_CRIT,
+        _ => STYLE_PERCENT,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CellVal {
     Empty,
     Text(String),
     Num(f64),
-    StyledText(String, u32), // style index: 0=normal, 1=header, 2=OK, 3=WARN, 4=CRIT
+    StyledText(String, u32), // style index: 0=normal, 1=header, 2=OK, 3=WARN, 4=CRIT, 11=UNKNOWN
     StyledNum(f64, u32),
+    /// Excel date serial: hari sejak 1899-12-30 + pecahan jam. Style 5. EXP-01.
+    Date(f64),
+    StyledDate(f64, u32),
+    /// Pecahan 0.0-1.0 (0.995 = 99.50%). Style 6, atau 7/8/9 bila styled. EXP-01.
+    Percent(f64),
+    StyledPercent(f64, u32),
+    /// Angka dengan format #,##0.00. Style 10. EXP-01.
+    Num2(f64),
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +68,11 @@ pub struct NativeLineChartSpec {
     pub row_start: usize,
     pub row_end: usize,
     pub series: Vec<ChartSeriesRef>,
+    /// Satuan semua seri di chart ini (EXP-04: satu chart tidak boleh
+    /// mencampur satuan berbeda). Contoh: "%", "ms".
+    pub unit: String,
+    pub x_axis_title: String,
+    pub y_axis_title: String,
 }
 
 pub fn col_index_to_letter(mut idx: usize) -> String {
@@ -175,23 +215,33 @@ pub fn build_xlsx_bytes(
     files.push(("xl/workbook.xml".into(), wb.into_bytes()));
     files.push(("xl/_rels/workbook.xml.rels".into(), wb_rels.into_bytes()));
 
-    // 4. xl/styles.xml (0=Normal, 1=Header Navy, 2=OK Green, 3=WARN Amber, 4=CRIT Red)
-    let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    // 4. xl/styles.xml
+    // EXP-01: 0=Normal, 1=Header Navy, 2=OK, 3=WARN, 4=CRIT,
+    //         5=Tanggal (numFmt 164), 6=Persen (165), 7=Persen OK, 8=Persen WARN,
+    //         9=Persen CRIT, 10=Angka 2 desimal (166), 11=UNKNOWN (abu-abu, EXP-02).
+    let styles = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <fonts count="5">
+  <numFmts count="3">
+    <numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm"/>
+    <numFmt numFmtId="165" formatCode="0.00%"/>
+    <numFmt numFmtId="166" formatCode="#,##0.00"/>
+  </numFmts>
+  <fonts count="6">
     <font><sz val="10"/><color rgb="FF0F172A"/><name val="Calibri"/></font>
     <font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
     <font><b/><sz val="10"/><color rgb="FF065F46"/><name val="Calibri"/></font>
     <font><b/><sz val="10"/><color rgb="FF92400E"/><name val="Calibri"/></font>
     <font><b/><sz val="10"/><color rgb="FF991B1B"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FF475569"/><name val="Calibri"/></font>
   </fonts>
-  <fills count="6">
+  <fills count="7">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FF0F172A"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFD1FAE5"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFFEF3C7"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFFEE2E2"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFE2E8F0"/></patternFill></fill>
   </fills>
   <borders count="2">
     <border><left/><right/><top/><bottom/><diagonal/></border>
@@ -204,14 +254,21 @@ pub fn build_xlsx_bytes(
     </border>
   </borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="5">
+  <cellXfs count="12">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>
     <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
     <xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
     <xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
     <xf numFmtId="0" fontId="4" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+    <xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+    <xf numFmtId="165" fontId="2" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="165" fontId="3" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="165" fontId="4" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="166" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="5" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
   </cellXfs>
-</styleSheet>"#;
+</styleSheet>"##;
     files.push(("xl/styles.xml".into(), styles.as_bytes().to_vec()));
 
     // 5. Data Worksheets
@@ -297,22 +354,30 @@ pub fn build_xlsx_bytes(
 
 fn render_worksheet_xml(sh: &Worksheet, drawing_rid: Option<&str>) -> String {
     let max_cols = sh.rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+    // EXP-02: lebar dihitung dari SEMUA baris (bukan cuma 200 pertama),
+    // tetap di-cap 50 karakter + 3 agar satu kolom panjang tidak mendominasi.
+    // Header selalu ikut dihitung karena baris pertama tidak pernah di-skip.
     let mut col_widths = vec![12usize; max_cols];
-    for row in sh.rows.iter().take(200) {
+    for row in sh.rows.iter() {
         for (ci, cell) in row.iter().enumerate() {
             let len = match cell {
                 CellVal::Empty => 0,
                 CellVal::Text(s) | CellVal::StyledText(s, _) => s.chars().count(),
                 CellVal::Num(n) | CellVal::StyledNum(n, _) => format!("{n:.3}").len(),
+                CellVal::Date(_) | CellVal::StyledDate(_, _) => 16, // "yyyy-mm-dd hh:mm"
+                CellVal::Percent(_) | CellVal::StyledPercent(_, _) => 8, // "100.00%"
+                CellVal::Num2(n) => format!("{n:.2}").len(),
             };
             col_widths[ci] = col_widths[ci].max(len.min(50) + 3);
         }
     }
 
     let mut xml = String::with_capacity(sh.rows.len() * 120 + 512);
+    // EXP-02: freeze panes baris header (ySplit=1, topLeftCell=A2).
     xml.push_str(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews>
   <cols>"#,
     );
     for (ci, w) in col_widths.iter().enumerate() {
@@ -339,6 +404,24 @@ fn render_worksheet_xml(sh: &Worksheet, drawing_rid: Option<&str>) -> String {
                     xml.push_str(&format!("<c r=\"{addr}\" s=\"{st}\"><v>{n}</v></c>"));
                 }
                 CellVal::Num(_) | CellVal::StyledNum(_, _) => {}
+                CellVal::Date(n) if n.is_finite() => {
+                    xml.push_str(&format!("<c r=\"{addr}\" s=\"{}\" ><v>{n}</v></c>", STYLE_DATE));
+                }
+                CellVal::StyledDate(n, st) if n.is_finite() => {
+                    xml.push_str(&format!("<c r=\"{addr}\" s=\"{st}\"><v>{n}</v></c>"));
+                }
+                CellVal::Date(_) | CellVal::StyledDate(_, _) => {}
+                CellVal::Percent(n) if n.is_finite() => {
+                    xml.push_str(&format!("<c r=\"{addr}\" s=\"{}\" ><v>{n}</v></c>", STYLE_PERCENT));
+                }
+                CellVal::StyledPercent(n, st) if n.is_finite() => {
+                    xml.push_str(&format!("<c r=\"{addr}\" s=\"{st}\"><v>{n}</v></c>"));
+                }
+                CellVal::Percent(_) | CellVal::StyledPercent(_, _) => {}
+                CellVal::Num2(n) if n.is_finite() => {
+                    xml.push_str(&format!("<c r=\"{addr}\" s=\"{}\" ><v>{n}</v></c>", STYLE_NUM2));
+                }
+                CellVal::Num2(_) => {}
                 CellVal::Text(t) => {
                     let s_idx = if is_hdr { 1 } else { 0 };
                     xml.push_str(&format!(
@@ -357,6 +440,12 @@ fn render_worksheet_xml(sh: &Worksheet, drawing_rid: Option<&str>) -> String {
         xml.push_str("</row>");
     }
     xml.push_str("</sheetData>");
+    // EXP-02: AutoFilter pada baris header (A1..kolom terakhir, baris terakhir).
+    if !sh.rows.is_empty() {
+        let last_col = col_index_to_letter(max_cols - 1);
+        let last_row = sh.rows.len();
+        xml.push_str(&format!("<autoFilter ref=\"A1:{last_col}{last_row}\"/>"));
+    }
     if let Some(rid) = drawing_rid {
         xml.push_str(&format!("<drawing r:id=\"{rid}\"/>"));
     }
@@ -385,7 +474,7 @@ fn render_line_chart_xml(cs: &NativeLineChartSpec) -> String {
           <c:tx><c:v>{title}</c:v></c:tx>
           <c:spPr><a:ln w="22225"><a:solidFill><a:srgbClr val="{color}"/></a:solidFill></a:ln></c:spPr>
           <c:marker><c:symbol val="none"/></c:marker>
-          <c:cat><c:strRef><c:f>{cat_f}</c:f></c:strRef></c:cat>
+          <c:cat><c:numRef><c:f>{cat_f}</c:f></c:numRef></c:cat>
           <c:val><c:numRef><c:f>{val_f}</c:f></c:numRef></c:val>
         </c:ser>"#,
             idx = idx,
@@ -396,6 +485,27 @@ fn render_line_chart_xml(cs: &NativeLineChartSpec) -> String {
         ));
     }
 
+    // EXP-04: sumbu X adalah date axis (kategori = serial tanggal Excel dari
+    // EXP-01, bukan teks), sumbu Y punya judul + format angka sesuai satuan.
+    let y_fmt: String = match cs.unit.as_str() {
+        "%" => "0.00\"%\"".to_string(),
+        "ms" => "0.00\" ms\"".to_string(),
+        "s" => "0.00\" s\"".to_string(),
+        "" => "#,##0.00".to_string(),
+        u => format!("#,##0.00\" {}\"", xml_escape(u)),
+    };
+    let x_title = if cs.x_axis_title.is_empty() { "Waktu".to_string() } else { cs.x_axis_title.clone() };
+    let y_title = if cs.y_axis_title.is_empty() {
+        if cs.unit.is_empty() { "Nilai".to_string() } else { format!("Nilai ({})", cs.unit) }
+    } else {
+        cs.y_axis_title.clone()
+    };
+    let axis_title = |t: &str| -> String {
+        format!(
+            "<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>",
+            xml_escape(t)
+        )
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
@@ -409,20 +519,31 @@ fn render_line_chart_xml(cs: &NativeLineChartSpec) -> String {
         <c:axId val="101"/>
         <c:axId val="102"/>
       </c:lineChart>
-      <c:catAx>
+      <c:dateAx>
         <c:axId val="101"/>
         <c:scaling><c:orientation val="minMax"/></c:scaling>
         <c:delete val="0"/>
         <c:axPos val="b"/>
+        {}
+        <c:numFmt formatCode="yyyy-mm-dd hh:mm" sourceLinked="0"/>
+        <c:majorTickMark val="out"/>
+        <c:tickLblPos val="nextTo"/>
         <c:crossAx val="102"/>
-      </c:catAx>
+        <c:crosses val="autoZero"/>
+        <c:lblOffset val="100"/>
+        <c:baseTimeUnit val="day"/>
+      </c:dateAx>
       <c:valAx>
         <c:axId val="102"/>
         <c:scaling><c:orientation val="minMax"/></c:scaling>
         <c:delete val="0"/>
         <c:axPos val="l"/>
         <c:majorGridlines/>
+        {}
+        <c:numFmt formatCode="{}" sourceLinked="0"/>
+        <c:tickLblPos val="nextTo"/>
         <c:crossAx val="101"/>
+        <c:crosses val="autoZero"/>
       </c:valAx>
     </c:plotArea>
     <c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend>
@@ -431,7 +552,10 @@ fn render_line_chart_xml(cs: &NativeLineChartSpec) -> String {
   </c:chart>
 </c:chartSpace>"#,
         xml_escape(&cs.chart_title),
-        ser_xml
+        ser_xml,
+        axis_title(&x_title),
+        axis_title(&y_title),
+        xml_escape(&y_fmt)
     )
 }
 
@@ -526,9 +650,9 @@ mod tests {
                     CellVal::Text("Waktu".into()),
                     CellVal::Text("Ping RTA (ms)".into()),
                 ],
-                vec![CellVal::Text("2026-12-01 10:00".into()), CellVal::Num(1.4)],
-                vec![CellVal::Text("2026-12-01 10:05".into()), CellVal::Empty],
-                vec![CellVal::Text("2026-12-01 10:10".into()), CellVal::Num(2.1)],
+                vec![CellVal::Date(46357.416666666664), CellVal::Num(1.4)],
+                vec![CellVal::Date(46357.42013888889), CellVal::Empty],
+                vec![CellVal::Date(46357.42361111111), CellVal::Num(2.1)],
             ],
         };
         let chart_ws = Worksheet {
@@ -544,6 +668,9 @@ mod tests {
             category_col: "A".into(),
             row_start: 2,
             row_end: 4,
+            unit: "ms".into(),
+            x_axis_title: "Waktu".into(),
+            y_axis_title: "Ping RTA (ms)".into(),
             series: vec![ChartSeriesRef {
                 title: "Ping RTA (ms)".into(),
                 sheet_name: "Data Grafik RRD".into(),
@@ -556,5 +683,14 @@ mod tests {
         let bytes = build_xlsx_bytes(&[ws], Some((&chart_ws, &charts)));
         assert!(bytes.starts_with(b"PK\x03\x04"));
         assert!(bytes.windows(4).any(|w| w == b"PK\x05\x06"));
+        // P0 (belum terverifikasi dengan cargo test di lingkungan ini):
+        // file disimpan tanpa kompresi, jadi XML-nya bisa dicari langsung.
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("numFmtId=\"164\""), "EXP-01: format tanggal hilang");
+        assert!(text.contains("numFmtId=\"165\""), "EXP-01: format persen hilang");
+        assert!(text.contains("ySplit=\"1\""), "EXP-02: freeze panes hilang");
+        assert!(text.contains("<autoFilter"), "EXP-02: AutoFilter hilang");
+        assert!(text.contains("<c:dateAx>"), "EXP-04: sumbu X harus date axis");
+        assert!(text.contains("Ping RTA (ms)"), "EXP-04: judul sumbu Y hilang");
     }
 }

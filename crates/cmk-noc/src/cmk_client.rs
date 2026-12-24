@@ -294,6 +294,49 @@ impl CmkClientManager {
         self.invalidate_cache().await;
         Ok(())
     }
+
+    /// Memicu refresh service discovery Checkmk (`mode: "refresh"`) tanpa mengubah service aktif.
+    /// Mengembalikan `Ok(true)` jika dipicu, `Ok(false)` jika mode mock/tanpa secret.
+    pub async fn trigger_service_discovery(&self, host_name: &str) -> Result<bool, String> {
+        let host = host_name.trim();
+        if host.is_empty() {
+            return Ok(false);
+        }
+        let cfg = self.get_effective_config().await;
+        if cfg.mode == "mock" || cfg.base_url.is_empty() || cfg.secret.is_empty() {
+            return Ok(false);
+        }
+
+        let client = self.http_client(cfg.insecure_tls);
+        let api_base = build_api_base_url(&cfg.base_url, &cfg.site);
+        let auth = format!("Bearer {} {}", cfg.username, cfg.secret);
+        let endpoint = format!("{api_base}/domain-types/service_discovery_run/actions/start/invoke");
+        let payload = json!({
+            "host_name": host,
+            "mode": "refresh"
+        });
+
+        let resp = client
+            .post(&endpoint)
+            .header("Authorization", auth)
+            .header("Accept", "application/json")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Gagal menghubungi REST API discovery Checkmk: {e}"))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "Service discovery ditolak Checkmk untuk '{host}' (HTTP {status}): {}",
+                truncate_str(&body, 200)
+            ));
+        }
+
+        self.invalidate_cache().await;
+        Ok(true)
+    }
 }
 
 pub fn normalize_base_url(raw: &str) -> String {

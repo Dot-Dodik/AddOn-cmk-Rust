@@ -1,14 +1,90 @@
 use crate::cmk_client::CmkClientManager;
 use crate::notifier::{dispatch_incident, dispatch_scheduled_digest, IncidentPayload};
 use crate::store::SettingsStore;
-use crate::types::{AlertItem, AlertRulesConfig};
+use crate::types::{AlertItem, AlertRulesConfig, DashboardSnapshot, HostState, ServiceState};
 use chrono::{Datelike, FixedOffset, Utc, Weekday};
 use dashmap::{DashMap, DashSet};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+const DISCOVERY_BOOT_DELAY: Duration = Duration::from_secs(120);
+const DISCOVERY_COOLDOWN: Duration = Duration::from_secs(600);
+const DISCOVERY_MAX_PER_CYCLE: usize = 3;
+
+#[derive(Debug, Default)]
+struct DiscoveryTracker {
+    prev_states: HashMap<String, HostState>,
+    pending_since: HashMap<String, Instant>,
+    last_triggered: HashMap<String, Instant>,
+}
+
+impl DiscoveryTracker {
+    fn observe_and_collect_due(&mut self, snapshot: &DashboardSnapshot, now: Instant) -> Vec<String> {
+        let mut active_hosts = HashSet::with_capacity(snapshot.hosts.len());
+        let mut timed_out_hosts = HashSet::new();
+
+        for svc in &snapshot.services {
+            if svc.description.eq_ignore_ascii_case("Check_MK Discovery")
+                && matches!(svc.state, ServiceState::CRIT | ServiceState::UNKNOWN)
+                && svc.output.to_ascii_lowercase().contains("timed out")
+            {
+                timed_out_hosts.insert(svc.host_name.as_str());
+            }
+        }
+
+        for host in &snapshot.hosts {
+            active_hosts.insert(host.name.clone());
+            let prev = self.prev_states.insert(host.name.clone(), host.state);
+            match host.state {
+                HostState::UP => {
+                    let came_back_up = matches!(prev, Some(HostState::DOWN | HostState::UNREACH));
+                    if came_back_up {
+                        self.pending_since.entry(host.name.clone()).or_insert(now);
+                    } else if timed_out_hosts.contains(host.name.as_str()) {
+                        // Host sudah UP tapi discovery masih timeout: antrekan segera (tetap kena cooldown).
+                        self.pending_since
+                            .entry(host.name.clone())
+                            .or_insert_with(|| now - DISCOVERY_BOOT_DELAY);
+                    }
+                }
+                HostState::DOWN | HostState::UNREACH => {
+                    self.pending_since.remove(&host.name);
+                }
+            }
+        }
+
+        self.prev_states.retain(|k, _| active_hosts.contains(k));
+        self.pending_since.retain(|k, _| active_hosts.contains(k));
+        self.last_triggered.retain(|k, t| {
+            active_hosts.contains(k) && now.saturating_duration_since(*t) < DISCOVERY_COOLDOWN
+        });
+
+        let mut due = Vec::new();
+        let ready: Vec<String> = self
+            .pending_since
+            .iter()
+            .filter(|(host, since)| {
+                now.saturating_duration_since(**since) >= DISCOVERY_BOOT_DELAY
+                    && self
+                        .last_triggered
+                        .get(*host)
+                        .map(|t| now.saturating_duration_since(*t) >= DISCOVERY_COOLDOWN)
+                        .unwrap_or(true)
+            })
+            .map(|(host, _)| host.clone())
+            .collect();
+
+        for host in ready.into_iter().take(DISCOVERY_MAX_PER_CYCLE) {
+            self.pending_since.remove(&host);
+            self.last_triggered.insert(host.clone(), now);
+            due.push(host);
+        }
+        due
+    }
+}
 
 #[derive(Debug, Clone)]
 struct CooldownEntry {
@@ -24,7 +100,9 @@ pub fn spawn_alert_worker(
     tokio::spawn(async move {
         let cooldowns: DashMap<String, CooldownEntry> = DashMap::new();
         let fired_slots: DashSet<String> = DashSet::new();
+        let mut discovery = DiscoveryTracker::default();
         let mut last_interval_poll: Option<Instant> = None;
+        let mut last_discovery_poll: Option<Instant> = None;
 
         info!("Background Alert Escalation & Scheduled Digest Worker started");
 
@@ -37,6 +115,13 @@ pub fn spawn_alert_worker(
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                    if last_discovery_poll
+                        .map(|t| t.elapsed() >= Duration::from_secs(30))
+                        .unwrap_or(true)
+                    {
+                        last_discovery_poll = Some(Instant::now());
+                        run_auto_discovery_cycle(&cmk, &mut discovery).await;
+                    }
                     if let Err(err) = run_cycle(&cmk, &store, &cooldowns, &fired_slots, &mut last_interval_poll).await {
                         error!(error = %err, "Alert monitor cycle encountered error");
                     }
@@ -46,11 +131,38 @@ pub fn spawn_alert_worker(
     });
 }
 
+async fn run_auto_discovery_cycle(cmk: &CmkClientManager, tracker: &mut DiscoveryTracker) {
+    let snapshot = cmk.get_snapshot(false).await;
+    if snapshot.connection.mode != "live" || !snapshot.connection.has_secret {
+        return;
+    }
+    let due_hosts = tracker.observe_and_collect_due(&snapshot, Instant::now());
+    for host in due_hosts {
+        match cmk.trigger_service_discovery(&host).await {
+            Ok(true) => info!(%host, "Triggered Checkmk service discovery refresh"),
+            Ok(false) => {}
+            Err(err) => warn!(%host, error = %err, "Auto service discovery refresh failed"),
+        }
+    }
+}
+
 fn is_alert_eligible(alert: &AlertItem, rules: &AlertRulesConfig) -> bool {
     if alert.acknowledged || alert.in_downtime {
         return false;
     }
     if alert.kind == "SERVICE" {
+        // Hindari spam alert saat Check_MK Discovery baru timeout sementara pada endpoint yang baru hidup.
+        if alert.device_category == "ENDPOINT"
+            && alert
+                .service_description
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("Check_MK Discovery"))
+                .unwrap_or(false)
+            && alert.output.to_ascii_lowercase().contains("timed out")
+            && alert.duration_seconds < 300
+        {
+            return false;
+        }
         match alert.severity.as_str() {
             "CRITICAL" => rules.notify_up_critical,
             "WARNING" => rules.notify_up_warning,
@@ -264,5 +376,98 @@ mod tests {
         let due_16 = collect_due_roles(&rules, "2026-12-04", "16:00", &fired);
         assert_eq!(due_16.len(), 1);
         assert_eq!(due_16[0].0, "ATASAN");
+    }
+
+    #[test]
+    fn discovery_tracker_triggers_on_boot_and_timeout_with_cooldown() {
+        use crate::types::{CmkHost, CmkService, ConnectionInfo, FleetSummary};
+
+        let make_snap = |host_state: HostState, disc_state: ServiceState, disc_out: &str| {
+            DashboardSnapshot {
+                timestamp: String::new(),
+                connection: ConnectionInfo {
+                    mode: "live".into(),
+                    configured_mode: "live".into(),
+                    base_url: "http://127.0.0.1".into(),
+                    site: "cmk".into(),
+                    connected: true,
+                    latency_ms: 1,
+                    source: Some("rest".into()),
+                    error: None,
+                    has_secret: true,
+                },
+                summary: FleetSummary::default(),
+                hosts: vec![CmkHost {
+                    name: "PC-1".into(),
+                    alias: "PC-1".into(),
+                    address: "192.168.1.10".into(),
+                    folder: "/".into(),
+                    state: host_state,
+                    acknowledged: false,
+                    in_downtime: false,
+                    output: String::new(),
+                    last_check: String::new(),
+                    state_age_seconds: 0,
+                    services_ok: 0,
+                    services_warn: 0,
+                    services_crit: 0,
+                    services_unknown: 0,
+                    cpu_percent: None,
+                    ram_percent: None,
+                    disk_health_percent: None,
+                    disk_type_label: None,
+                    latency_ms: None,
+                    device_category: "ENDPOINT".into(),
+                    down_hw_crit: 0,
+                    down_hw_warn: 0,
+                }],
+                services: vec![CmkService {
+                    id: "SVC::PC-1::Check_MK Discovery".into(),
+                    host_name: "PC-1".into(),
+                    description: "Check_MK Discovery".into(),
+                    state: disc_state,
+                    acknowledged: false,
+                    in_downtime: false,
+                    output: disc_out.into(),
+                    perf_data: String::new(),
+                    metrics: Vec::new(),
+                    last_check: String::new(),
+                    state_age_seconds: 60,
+                    check_command: String::new(),
+                }],
+                alerts: Vec::new(),
+            }
+        };
+
+        let mut tracker = DiscoveryTracker::default();
+        let t0 = Instant::now();
+
+        // DOWN -> UP queues discovery and waits DISCOVERY_BOOT_DELAY (120s)
+        assert!(tracker
+            .observe_and_collect_due(&make_snap(HostState::DOWN, ServiceState::OK, "OK"), t0)
+            .is_empty());
+        assert!(tracker
+            .observe_and_collect_due(&make_snap(HostState::UP, ServiceState::OK, "OK"), t0 + Duration::from_secs(10))
+            .is_empty());
+        let due = tracker.observe_and_collect_due(
+            &make_snap(HostState::UP, ServiceState::OK, "OK"),
+            t0 + Duration::from_secs(135),
+        );
+        assert_eq!(due, vec!["PC-1"]);
+
+        // Still suppressed by 10-minute cooldown even if Discovery times out
+        assert!(tracker
+            .observe_and_collect_due(
+                &make_snap(HostState::UP, ServiceState::CRIT, "(Service Check Timed Out)"),
+                t0 + Duration::from_secs(200),
+            )
+            .is_empty());
+
+        // Triggers again after cooldown expires when still timed out
+        let due_after_cd = tracker.observe_and_collect_due(
+            &make_snap(HostState::UP, ServiceState::CRIT, "(Service Check Timed Out)"),
+            t0 + Duration::from_secs(800),
+        );
+        assert_eq!(due_after_cd, vec!["PC-1"]);
     }
 }

@@ -1,5 +1,6 @@
 use crate::cmk_client::CmkClientManager;
 use crate::notifier::{dispatch_incident, dispatch_scheduled_digest, IncidentPayload};
+use crate::perfdata::is_discovery_comm_error;
 use crate::store::SettingsStore;
 use crate::types::{AlertItem, AlertRulesConfig, DashboardSnapshot, HostState, ServiceState};
 use chrono::{Datelike, FixedOffset, Utc, Weekday};
@@ -10,9 +11,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-const DISCOVERY_BOOT_DELAY: Duration = Duration::from_secs(120);
-const DISCOVERY_COOLDOWN: Duration = Duration::from_secs(3600);
-const DISCOVERY_MAX_PER_CYCLE: usize = 3;
+const DISCOVERY_BOOT_DELAY: Duration = Duration::from_secs(60);
+const DISCOVERY_COOLDOWN: Duration = Duration::from_secs(300);
+const DISCOVERY_MAX_PER_CYCLE: usize = 5;
 
 #[derive(Debug, Default)]
 struct DiscoveryTracker {
@@ -24,14 +25,16 @@ struct DiscoveryTracker {
 impl DiscoveryTracker {
     fn observe_and_collect_due(&mut self, snapshot: &DashboardSnapshot, now: Instant) -> Vec<String> {
         let mut active_hosts = HashSet::with_capacity(snapshot.hosts.len());
-        let mut timed_out_hosts = HashSet::new();
+        let mut stale_disc_hosts = HashSet::new();
+        let mut agent_ok_hosts = HashSet::new();
 
         for svc in &snapshot.services {
-            if svc.description.eq_ignore_ascii_case("Check_MK Discovery")
-                && matches!(svc.state, ServiceState::CRIT | ServiceState::UNKNOWN)
-                && svc.output.to_ascii_lowercase().contains("timed out")
+            if is_discovery_comm_error(svc) {
+                stale_disc_hosts.insert(svc.host_name.as_str());
+            } else if svc.description.eq_ignore_ascii_case("Check_MK")
+                && svc.state == ServiceState::OK
             {
-                timed_out_hosts.insert(svc.host_name.as_str());
+                agent_ok_hosts.insert(svc.host_name.as_str());
             }
         }
 
@@ -41,13 +44,16 @@ impl DiscoveryTracker {
             match host.state {
                 HostState::UP => {
                     let came_back_up = matches!(prev, Some(HostState::DOWN | HostState::UNREACH));
-                    if came_back_up {
+                    if stale_disc_hosts.contains(host.name.as_str()) {
+                        if !came_back_up || agent_ok_hosts.contains(host.name.as_str()) {
+                            // Host sudah UP (atau agen Check_MK sudah OK): antrekan segera (tetap kena cooldown).
+                            self.pending_since
+                                .insert(host.name.clone(), now - DISCOVERY_BOOT_DELAY);
+                        } else {
+                            self.pending_since.entry(host.name.clone()).or_insert(now);
+                        }
+                    } else if came_back_up {
                         self.pending_since.entry(host.name.clone()).or_insert(now);
-                    } else if timed_out_hosts.contains(host.name.as_str()) {
-                        // Host sudah UP tapi discovery masih timeout: antrekan segera (tetap kena cooldown).
-                        self.pending_since
-                            .entry(host.name.clone())
-                            .or_insert_with(|| now - DISCOVERY_BOOT_DELAY);
                     }
                 }
                 HostState::DOWN | HostState::UNREACH => {
@@ -447,7 +453,7 @@ mod tests {
         let mut tracker = DiscoveryTracker::default();
         let t0 = Instant::now();
 
-        // DOWN -> UP queues discovery and waits DISCOVERY_BOOT_DELAY (120s)
+        // DOWN -> UP queues discovery and waits DISCOVERY_BOOT_DELAY (60s)
         assert!(tracker
             .observe_and_collect_due(&make_snap(HostState::DOWN, ServiceState::OK, "OK"), t0)
             .is_empty());
@@ -456,22 +462,30 @@ mod tests {
             .is_empty());
         let due = tracker.observe_and_collect_due(
             &make_snap(HostState::UP, ServiceState::OK, "OK"),
-            t0 + Duration::from_secs(135),
+            t0 + Duration::from_secs(75),
         );
         assert_eq!(due, vec!["PC-1"]);
 
-        // Still suppressed by 60-minute cooldown even if Discovery times out
+        // Still suppressed by 5-minute cooldown even if Discovery shows No route to host
         assert!(tracker
             .observe_and_collect_due(
-                &make_snap(HostState::UP, ServiceState::CRIT, "(Service Check Timed Out)"),
-                t0 + Duration::from_secs(1000),
+                &make_snap(
+                    HostState::UP,
+                    ServiceState::CRIT,
+                    "Services vanished: 22 (checkmk_agent: 1, local: 17), [Errno 113] No route to host(!!)",
+                ),
+                t0 + Duration::from_secs(200),
             )
             .is_empty());
 
-        // Triggers again after cooldown expires when still timed out
+        // Triggers again after cooldown expires when still showing stale comm error
         let due_after_cd = tracker.observe_and_collect_due(
-            &make_snap(HostState::UP, ServiceState::CRIT, "(Service Check Timed Out)"),
-            t0 + Duration::from_secs(3800),
+            &make_snap(
+                HostState::UP,
+                ServiceState::CRIT,
+                "Services vanished: 22 (checkmk_agent: 1, local: 17), [Errno 113] No route to host(!!)",
+            ),
+            t0 + Duration::from_secs(380),
         );
         assert_eq!(due_after_cd, vec!["PC-1"]);
     }

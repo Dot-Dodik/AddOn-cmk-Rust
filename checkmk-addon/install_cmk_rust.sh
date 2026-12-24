@@ -40,6 +40,7 @@ ScriptAlias /${SITE}/cmk_excel "${TARGET_DIR}/index.cgi"
 <Directory "${TARGET_DIR}">
     Options +ExecCGI
     AddHandler cgi-script .cgi
+    CGIPassAuth On
     Require all granted
     SetEnv OMD_SITE "${SITE}"
     SetEnv OMD_ROOT "${SITE_ROOT}"

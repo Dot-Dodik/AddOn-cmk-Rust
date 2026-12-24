@@ -1325,8 +1325,58 @@
       window.open('https://wa.me/' + phone + '?text=' + encodeURIComponent(text), '_blank', 'noopener');
     }
 
-    async function openHostDetail(hostName) {
+    let SHOW_ALL_OFFLINE_SVCS = false;
+    let LAST_DETAIL_HOST = '';
+    function toggleOfflineSvcs(hostName) {
+      SHOW_ALL_OFFLINE_SVCS = !SHOW_ALL_OFFLINE_SVCS;
+      openHostDetail(hostName, true);
+    }
+    function isOfflineHistorySvc(desc) {
+      const d = (desc || '').trim().toLowerCase();
+      if (d === 'health_battery' || d === 'battery_health') return true;
+      if (d.startsWith('health_storage') || d.startsWith('storage_health') || d.startsWith('disk_health') || d.startsWith('smart')) return true;
+      if (d === 'cpu_info' || d === 'info_cpu' || d.includes('fan_health') || d.includes('health_fan') || d.includes('cpu_temp') || d.includes('thermal') || d.startsWith('temperature')) return true;
+      if (!d.includes('health_ram') && !d.includes('ram_health') && (d === 'ram_usage' || d === 'info_ram_usage' || d === 'memory' || d === 'ram' || d.startsWith('memory and pagefile') || d.startsWith('memory used'))) return true;
+      if (d.startsWith('cpu utilization') || d === 'cpu load') return true;
+      return false;
+    }
+    function isDiscoveryCommErrSvc(s) {
+      if ((s.description || '').toLowerCase() !== 'check_mk discovery') return false;
+      if (s.state !== 'CRIT' && s.state !== 'UNKNOWN') return false;
+      const out = (s.output || '').toLowerCase();
+      return [
+        'timed out',
+        'communication failed',
+        'no route to host',
+        'connection refused',
+        'connection reset',
+        'network is unreachable',
+        'cannot get data from tcp port',
+        'empty output from host'
+      ].some(k => out.includes(k));
+    }
+    function isOfflineCommErrSvc(s) {
+      if (s.state !== 'CRIT' && s.state !== 'UNKNOWN') return false;
+      const d = (s.description || '').toLowerCase();
+      const out = (s.output || '').toLowerCase();
+      if (d === 'check_mk' || d === 'check_mk discovery' || d === 'ping') return true;
+      return [
+        'no route to host',
+        'communication failed',
+        'timed out',
+        'connection refused',
+        'network is unreachable',
+        '100% packet loss',
+        'host is down'
+      ].some(k => out.includes(k));
+    }
+
+    async function openHostDetail(hostName, keepToggle) {
       if (!SNAP) return;
+      if (!keepToggle && LAST_DETAIL_HOST !== hostName) {
+        SHOW_ALL_OFFLINE_SVCS = false;
+        LAST_DETAIL_HOST = hostName;
+      }
       const h = SNAP.hosts.find(x => x.name === hostName);
       if (!h) return;
       if (!CONTACTS[hostName]) await fetchContacts();
@@ -1397,19 +1447,55 @@
         </div>
       `;
 
-      const svcs = SNAP.services.filter(s => s.hostName === hostName).sort((a, b) => {
+      const isOfflineEndpoint = h.state !== 'UP' && h.deviceCategory !== 'INFRA';
+      const isOnlineEndpoint = h.state === 'UP' && h.deviceCategory !== 'INFRA';
+      const allSvcs = SNAP.services.filter(s => s.hostName === hostName);
+      let svcs = allSvcs;
+      let offlineBar = '';
+      if (isOfflineEndpoint) {
+        const histSvcs = allSvcs.filter(s => isOfflineHistorySvc(s.description));
+        if (!SHOW_ALL_OFFLINE_SVCS && histSvcs.length > 0) {
+          svcs = histSvcs;
+        }
+        if (allSvcs.length > histSvcs.length) {
+          const btnLabel = SHOW_ALL_OFFLINE_SVCS
+            ? 'Hanya 5 History Utama'
+            : `Tampilkan Semua Service (${allSvcs.length})`;
+          offlineBar = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;padding:7px 10px;border-radius:8px;background:var(--bg-inset);border:1px solid var(--border-soft);font-size:11.5px;color:var(--text-sub)">
+            <span>Device Offline &mdash; menampilkan ${SHOW_ALL_OFFLINE_SVCS ? 'semua service' : '5 history terakhir (Baterai, SSD/HDD, Suhu, RAM, CPU)'}.</span>
+            <button class="btn" style="padding:3px 9px;font-size:11px" onclick="toggleOfflineSvcs('${esc(hostName)}')">${btnLabel}</button>
+          </div>`;
+        }
+      }
+      const svcRank = s => {
+        const mutedOffline = isOfflineEndpoint && isOfflineCommErrSvc(s);
+        const mutedSync = isOnlineEndpoint && isDiscoveryCommErrSvc(s);
+        if (mutedOffline || mutedSync) return 4;
         const r = { CRIT: 0, WARN: 1, UNKNOWN: 2, OK: 3 };
-        return (r[a.state] ?? 4) - (r[b.state] ?? 4);
-      });
-      document.getElementById('hmServices').innerHTML = `<div class="svc-table-wrap"><table class="tbl">
+        return r[s.state] ?? 4;
+      };
+      svcs = [...svcs].sort((a, b) => svcRank(a) - svcRank(b));
+      document.getElementById('hmServices').innerHTML = `${offlineBar}<div class="svc-table-wrap"><table class="tbl">
         <thead><tr><th>Service</th><th>State</th><th>Output</th><th>Aksi</th></tr></thead>
         <tbody>${svcs.map(s => {
-          const bCls = s.state === 'OK' ? 'badge-ok' : (s.state === 'WARN' ? 'badge-warn' : 'badge-crit');
+          const mutedOffline = isOfflineEndpoint && isOfflineCommErrSvc(s);
+          const mutedSync = isOnlineEndpoint && isDiscoveryCommErrSvc(s);
+          const badgeHtml = mutedOffline
+            ? '<span class="badge badge-muted">OFFLINE</span>'
+            : (mutedSync
+                ? '<span class="badge badge-muted">SYNC</span>'
+                : `<span class="badge ${s.state === 'OK' ? 'badge-ok' : (s.state === 'WARN' ? 'badge-warn' : 'badge-crit')}">${esc(s.state)}</span>`);
+          const outHtml = mutedSync
+            ? `<span style="color:var(--text-muted)">[Menunggu sinkronisasi ulang discovery] </span>${esc(s.output)}`
+            : esc(s.output);
+          const actHtml = (!mutedOffline && !mutedSync && s.state !== 'OK' && !s.acknowledged)
+            ? `<button class="btn" style="padding:3px 8px;font-size:11px" onclick="ackAlert('${esc(s.id)}','SERVICE','${esc(s.hostName)}','${esc(s.description)}');closeModal('hostModal')">Ack</button>`
+            : '-';
           return `<tr>
             <td style="font-weight:600">${esc(s.description)}</td>
-            <td><span class="badge ${bCls}">${esc(s.state)}</span></td>
-            <td style="color:var(--text-sub)">${esc(s.output)}</td>
-            <td>${s.state !== 'OK' && !s.acknowledged ? `<button class="btn" style="padding:3px 8px;font-size:11px" onclick="ackAlert('${esc(s.id)}','SERVICE','${esc(s.hostName)}','${esc(s.description)}');closeModal('hostModal')">Ack</button>` : '-'}</td>
+            <td>${badgeHtml}</td>
+            <td style="color:var(--text-sub)">${outHtml}</td>
+            <td>${actHtml}</td>
           </tr>`;
         }).join('') || '<tr><td colspan="4">Belum ada data service.</td></tr>'}</tbody>
       </table></div>`;

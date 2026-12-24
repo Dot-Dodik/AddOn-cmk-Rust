@@ -458,6 +458,18 @@ pub fn enrich_hosts_with_telemetry(
         let mut best_ping_rtt: Option<(u8, f64)> = None;
 
         for svc in host_svcs {
+            if host.state == crate::types::HostState::UP
+                && host.device_category != "INFRA"
+                && is_discovery_comm_error(svc)
+            {
+                match svc.state {
+                    ServiceState::CRIT => host.services_crit = host.services_crit.saturating_sub(1),
+                    ServiceState::UNKNOWN => {
+                        host.services_unknown = host.services_unknown.saturating_sub(1)
+                    }
+                    _ => {}
+                }
+            }
             if host.state != crate::types::HostState::UP
                 && is_down_eligible_health_service(&svc.description)
             {
@@ -707,6 +719,27 @@ fn is_cpu_util_service(desc_l: &str) -> bool {
         || desc_l == "cpu load"
 }
 
+/// Returns true when `Check_MK Discovery` is CRIT/UNKNOWN purely due to a transient or offline
+/// agent communication failure (e.g. `Timed Out`, `No route to host`, `Connection refused`),
+/// rather than real unmonitored/changed services on a reachable agent.
+pub fn is_discovery_comm_error(svc: &CmkService) -> bool {
+    if !svc.description.eq_ignore_ascii_case("Check_MK Discovery") {
+        return false;
+    }
+    if !matches!(svc.state, ServiceState::CRIT | ServiceState::UNKNOWN) {
+        return false;
+    }
+    let out_l = svc.output.to_ascii_lowercase();
+    out_l.contains("timed out")
+        || out_l.contains("communication failed")
+        || out_l.contains("no route to host")
+        || out_l.contains("connection refused")
+        || out_l.contains("connection reset")
+        || out_l.contains("network is unreachable")
+        || out_l.contains("cannot get data from tcp port")
+        || out_l.contains("empty output from host")
+}
+
 /// Returns true for the 5 last-check history signals used to score offline endpoint devices:
 /// battery, SSD/HDD health, temperature/fan, RAM usage, and CPU utilization.
 pub fn is_offline_device_health_service(description: &str) -> bool {
@@ -786,10 +819,15 @@ pub fn compute_device_health(host: &CmkHost, host_svcs: &[&CmkService]) -> (f64,
         }
         filtered
     } else {
-        if host_svcs.is_empty() {
+        let filtered: Vec<&CmkService> = host_svcs
+            .iter()
+            .copied()
+            .filter(|s| is_infra || !is_discovery_comm_error(s))
+            .collect();
+        if filtered.is_empty() {
             return (100.0, "SEHAT");
         }
-        host_svcs.to_vec()
+        filtered
     };
 
     let total = eligible.len() as u32;
@@ -1100,6 +1138,11 @@ mod tests {
             mk_host("PC-OFF-BADBAT-AC", HostState::DOWN, "ENDPOINT"),
             mk_host("PC-OFF-NO5SIG", HostState::DOWN, "ENDPOINT"),
             mk_host("RTR-OFF", HostState::DOWN, "INFRA"),
+            {
+                let mut h = mk_host("PC-UP-STALE-DISC", HostState::UP, "ENDPOINT");
+                h.services_crit = 1;
+                h
+            },
         ];
         let mut svcs = vec![
             // Case 1: BCPKDR-CORDDLV-SATRIYO-like laptop (22 OK, 1 Memory WARN, 1 HDD 0% CRIT, 1 AC Battery 38% CRIT)
@@ -1220,6 +1263,16 @@ mod tests {
         ]);
         // Case 5: Offline INFRA -> 0.0% KRITIS
         svcs.push(mk_svc("RTR-OFF", "PING", ServiceState::CRIT));
+        // Case 6: UP endpoint with stale Check_MK Discovery comm error -> neutralized
+        svcs.extend([
+            mk_svc("PC-UP-STALE-DISC", "Check_MK", ServiceState::OK),
+            mk_svc_out(
+                "PC-UP-STALE-DISC",
+                "Check_MK Discovery",
+                ServiceState::CRIT,
+                "Services vanished: 22 (checkmk_agent: 1, local: 17), [agent] Communication failed: [Errno 113] No route to host(!!)",
+            ),
+        ]);
 
         enrich_hosts_with_telemetry(&mut hosts, &svcs, None);
 
@@ -1266,6 +1319,11 @@ mod tests {
         assert_eq!(
             (hosts[8].health_score, hosts[8].health_status.as_str()),
             (0.0, "KRITIS")
+        );
+        assert_eq!(hosts[9].services_crit, 0);
+        assert_eq!(
+            (hosts[9].health_score, hosts[9].health_status.as_str()),
+            (100.0, "SEHAT")
         );
     }
 }

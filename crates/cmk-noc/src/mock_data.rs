@@ -1,5 +1,6 @@
 use crate::perfdata::{
-    enrich_hosts_with_telemetry, is_down_eligible_health_service, parse_perf_data,
+    enrich_hosts_with_telemetry, is_discovery_comm_error, is_down_eligible_health_service,
+    parse_perf_data,
 };
 use crate::types::{
     AlertItem, CmkHost, CmkService, ConnectionInfo, DashboardSnapshot, FleetSummary, HostState,
@@ -139,11 +140,12 @@ pub fn build_alerts_and_summary(
             .map(|h| h.device_category.clone())
             .unwrap_or_else(|| "ENDPOINT".to_string());
         let is_down_hw_service = !parent_is_up && is_down_eligible_health_service(&s.description);
+        let ignore_stale_disc = parent_cat != "INFRA" && is_discovery_comm_error(s);
 
         // Global Health Service Pool:
-        // 1. All services on UP hosts
+        // 1. All services on UP hosts (excluding stale Check_MK Discovery comm errors on endpoints)
         // 2. Strictly ONLY `Health_Battery` and `Storage_Health` (`Health_Storage`) on DOWN hosts!
-        if parent_is_up || is_down_hw_service {
+        if !ignore_stale_disc && (parent_is_up || is_down_hw_service) {
             gh_svcs_total += 1;
             match s.state {
                 ServiceState::OK => gh_svcs_ok += 1,
@@ -153,9 +155,11 @@ pub fn build_alerts_and_summary(
         }
 
         // Alert & Critical Evaluation:
-        // - On UP hosts: CRITICAL & WARNING services are active alerts.
+        // - On UP hosts: CRITICAL & WARNING services are active alerts (except stale discovery comm errors on endpoints).
         // - On DOWN hosts: ONLY CRITICAL on `Health_Battery` or `Storage_Health` is read as Critical!
-        let emit_service_alert = if parent_is_up {
+        let emit_service_alert = if ignore_stale_disc {
+            false
+        } else if parent_is_up {
             s.state == ServiceState::CRIT || s.state == ServiceState::WARN
         } else {
             is_down_hw_service && s.state == ServiceState::CRIT

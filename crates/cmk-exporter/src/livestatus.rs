@@ -12,6 +12,59 @@ pub fn clean_lql_val(val: &str) -> String {
     val.replace(['\r', '\n'], " ").trim().to_string()
 }
 
+/// Strictly validate a Checkmk host name before using it in LQL queries or external commands.
+pub fn is_safe_cmk_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 128
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Send one or more newline-separated Livestatus external `COMMAND [...]` lines.
+/// Livestatus does not return a `fixed16` header for external commands.
+#[cfg(unix)]
+pub fn send_livestatus_command(
+    socket_path: &Path,
+    command_lines: &str,
+    timeout_sec: u64,
+) -> Result<(), String> {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    if !socket_path.exists() {
+        return Err(format!(
+            "Livestatus socket tidak ditemukan di {}",
+            socket_path.display()
+        ));
+    }
+
+    let payload = format!("{}\n\n", command_lines.trim());
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| format!("Gagal terhubung ke Livestatus socket: {e}"))?;
+    let timeout = Some(Duration::from_secs(timeout_sec.max(3)));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|e| format!("Gagal mengirim perintah Livestatus: {e}"))?;
+    let _ = stream.shutdown(Shutdown::Write);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn send_livestatus_command(
+    socket_path: &Path,
+    _command_lines: &str,
+    _timeout_sec: u64,
+) -> Result<(), String> {
+    Err(format!(
+        "Livestatus Unix Socket ({}) hanya tersedia saat dijalankan di server Linux/OMD Checkmk.",
+        socket_path.display()
+    ))
+}
+
 /// Validate a Livestatus `fixed16` 16-byte response header and enforce the 64 MiB allocation cap.
 #[allow(dead_code)]
 pub fn parse_fixed16_header(header: &[u8; 16]) -> Result<(u16, usize), String> {
@@ -299,5 +352,17 @@ mod tests {
         assert!(!esc.contains('>'));
         assert!(!esc.contains('&'));
         assert!(esc.contains("\\u003c/script\\u003e"));
+    }
+
+    #[test]
+    fn validates_safe_cmk_hostnames() {
+        assert!(is_safe_cmk_hostname("BCPKDR-CORDDLV-SATRIYO"));
+        assert!(is_safe_cmk_hostname("host_01.local"));
+        assert!(!is_safe_cmk_hostname(""));
+        assert!(!is_safe_cmk_hostname("host;COMMAND"));
+        assert!(!is_safe_cmk_hostname("host\nname"));
+        assert!(!is_safe_cmk_hostname("host name"));
+        assert!(!is_safe_cmk_hostname("host/path"));
+        assert!(!is_safe_cmk_hostname(&"a".repeat(129)));
     }
 }

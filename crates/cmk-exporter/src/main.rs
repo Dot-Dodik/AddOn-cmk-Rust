@@ -2,7 +2,10 @@ mod livestatus;
 mod rrd;
 mod xlsx;
 
-use crate::livestatus::{clean_lql_val, json_escape, parse_json_2d_table, query_livestatus_raw};
+use crate::livestatus::{
+    clean_lql_val, is_safe_cmk_hostname, json_escape, parse_json_2d_table, query_livestatus_raw,
+    send_livestatus_command,
+};
 use crate::rrd::{build_rrd_matrix, RrdSeries};
 use crate::xlsx::{
     build_xlsx_bytes, col_index_to_letter, CellVal, ChartSeriesRef, NativeLineChartSpec, Worksheet,
@@ -46,6 +49,9 @@ fn run_cgi() -> Result<(), String> {
 
     match action {
         "api_noc_live" => handle_api_noc_live(&site, &live_socket),
+        "reschedule_discovery" => {
+            handle_reschedule_discovery(&site, &omd_root, &live_socket, &params)
+        }
         "catalog" => handle_catalog(&live_socket),
         "compare_json" => handle_compare_json(&rrdtool_bin, &perfdata_dir, &live_socket, &params),
         "download" => handle_download(&site, &live_socket, &rrdtool_bin, &perfdata_dir, &params),
@@ -77,6 +83,146 @@ fn handle_api_noc_live(site: &str, live_socket: &Path) -> Result<(), String> {
     );
     write_json_response(200, &payload);
     Ok(())
+}
+
+fn handle_reschedule_discovery(
+    site: &str,
+    omd_root: &Path,
+    live_socket: &Path,
+    params: &HashMap<String, String>,
+) -> Result<(), String> {
+    let method = std::env::var("REQUEST_METHOD").unwrap_or_default();
+    if !method.eq_ignore_ascii_case("POST") {
+        write_json_response(
+            405,
+            "{\"status\":\"error\",\"error\":\"Method POST required\"}",
+        );
+        return Ok(());
+    }
+
+    let cred = std::env::var("HTTP_X_CMK_AUTOMATION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("HTTP_AUTHORIZATION").ok().and_then(|v| {
+                let t = v.trim();
+                t.strip_prefix("Bearer ")
+                    .or_else(|| t.strip_prefix("bearer "))
+                    .map(|s| s.trim().to_string())
+            })
+        })
+        .unwrap_or_default();
+
+    if cred.is_empty()
+        || !cred.contains(' ')
+        || cred.contains('\r')
+        || cred.contains('\n')
+    {
+        write_json_response(
+            401,
+            "{\"status\":\"error\",\"error\":\"Missing automation credentials\"}",
+        );
+        return Ok(());
+    }
+
+    if !verify_local_cmk_automation_auth(site, omd_root, &cred) {
+        write_json_response(
+            401,
+            "{\"status\":\"error\",\"error\":\"Invalid Checkmk automation credentials\"}",
+        );
+        return Ok(());
+    }
+
+    let host = params.get("host").map(|s| s.trim()).unwrap_or_default();
+    if !is_safe_cmk_hostname(host) {
+        write_json_response(
+            400,
+            "{\"status\":\"error\",\"error\":\"Invalid host parameter\"}",
+        );
+        return Ok(());
+    }
+
+    let host_check = query_livestatus_raw(
+        live_socket,
+        &format!("GET hosts\nFilter: name = {host}\nColumns: name"),
+        5,
+    )?;
+    if parse_json_2d_table(&host_check).is_empty() {
+        write_json_response(404, "{\"status\":\"error\",\"error\":\"Host not found\"}");
+        return Ok(());
+    }
+
+    let now = now_unix().max(0);
+    let cmds = format!(
+        "COMMAND [{now}] SCHEDULE_FORCED_SVC_CHECK;{host};Check_MK;{now}\n\
+         COMMAND [{now}] SCHEDULE_FORCED_SVC_CHECK;{host};Check_MK Discovery;{now}"
+    );
+    send_livestatus_command(live_socket, &cmds, 5)?;
+
+    let body = format!(
+        "{{\"status\":\"ok\",\"host\":\"{}\",\"rescheduled\":[\"Check_MK\",\"Check_MK Discovery\"]}}",
+        json_escape(host)
+    );
+    write_json_response(200, &body);
+    Ok(())
+}
+
+fn verify_local_cmk_automation_auth(site: &str, omd_root: &Path, cred: &str) -> bool {
+    use std::io::Read;
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let mut addr = "127.0.0.1".to_string();
+    let mut port: u16 = 5000;
+    if let Ok(conf) = std::fs::read_to_string(omd_root.join("etc/omd/site.conf")) {
+        for line in conf.lines() {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("CONFIG_APACHE_TCP_ADDR=") {
+                let clean = val.trim().trim_matches('\'').trim_matches('"');
+                if !clean.is_empty() {
+                    addr = clean.to_string();
+                }
+            } else if let Some(val) = trimmed.strip_prefix("CONFIG_APACHE_TCP_PORT=") {
+                let clean = val.trim().trim_matches('\'').trim_matches('"');
+                if let Ok(p) = clean.parse::<u16>() {
+                    port = p;
+                }
+            }
+        }
+    }
+
+    let connect_to = |h: &str, p: u16| -> Option<TcpStream> {
+        let sock: SocketAddr = (h, p).to_socket_addrs().ok()?.next()?;
+        TcpStream::connect_timeout(&sock, Duration::from_secs(3)).ok()
+    };
+
+    let Some(mut stream) = connect_to(&addr, port).or_else(|| connect_to("127.0.0.1", 80)) else {
+        return false;
+    };
+    let timeout = Some(Duration::from_secs(4));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    let req = format!(
+        "GET /{site}/check_mk/api/1.0/version HTTP/1.0\r\n\
+         Host: 127.0.0.1\r\n\
+         Authorization: Bearer {cred}\r\n\
+         Accept: application/json\r\n\
+         Connection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    let first_line = resp.lines().next().unwrap_or_default();
+    first_line.starts_with("HTTP/1.1 200 ") || first_line.starts_with("HTTP/1.0 200 ")
 }
 
 fn handle_catalog(live_socket: &Path) -> Result<(), String> {

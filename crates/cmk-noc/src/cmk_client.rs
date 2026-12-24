@@ -295,9 +295,10 @@ impl CmkClientManager {
         Ok(())
     }
 
-    /// Memicu recheck `Check_MK Discovery`:
-    /// 1. Jika `CMK_LIVESTATUS_ADDR` diset, kirim `SCHEDULE_FORCED_SVC_CHECK` langsung ke core Nagios/Livestatus.
-    /// 2. Fallback: panggil REST API `service_discovery_run` (`mode: "refresh"`) TANPA mengikuti redirect `wait-for-completion`.
+    /// Memicu recheck `Check_MK` & `Check_MK Discovery`:
+    /// 1. Direct Livestatus (`CMK_LIVESTATUS_ADDR` atau socket lokal `/omd/sites/<site>/tmp/run/live`).
+    /// 2. Authenticated CGI Livestatus Bridge (`/<site>/cmk_excel?action=reschedule_discovery`).
+    /// 3. Fallback: REST API `service_discovery_run` (`mode: "refresh"`) TANPA mengikuti redirect `wait-for-completion`.
     /// Mengembalikan `Ok(true)` jika dipicu, `Ok(false)` jika mode mock/tanpa akses.
     pub async fn trigger_service_discovery(&self, host_name: &str) -> Result<bool, String> {
         let host = host_name.trim();
@@ -309,15 +310,36 @@ impl CmkClientManager {
             return Ok(false);
         }
 
+        let now = Utc::now().timestamp().max(0);
+        let cmd = format!(
+            "COMMAND [{now}] SCHEDULE_FORCED_SVC_CHECK;{host};Check_MK;{now}\n\
+             COMMAND [{now}] SCHEDULE_FORCED_SVC_CHECK;{host};Check_MK Discovery;{now}\n\n"
+        );
+
+        let mut ls_candidates: Vec<String> = Vec::new();
         if let Ok(ls_addr) = std::env::var("CMK_LIVESTATUS_ADDR") {
             let addr = ls_addr.trim();
             if !addr.is_empty() {
-                let now = Utc::now().timestamp().max(0);
-                let cmd = format!("COMMAND [{now}] SCHEDULE_FORCED_SVC_CHECK;{host};Check_MK Discovery;{now}\n\n");
-                if send_direct_livestatus_command(addr, cmd.as_bytes()).await.is_ok() {
-                    self.invalidate_cache().await;
-                    return Ok(true);
+                ls_candidates.push(addr.to_string());
+            }
+        }
+        #[cfg(unix)]
+        {
+            let clean_site = cfg.site.trim_matches('/');
+            if !clean_site.is_empty() {
+                let sock = format!("/omd/sites/{clean_site}/tmp/run/live");
+                if std::path::Path::new(&sock).exists() && !ls_candidates.contains(&sock) {
+                    ls_candidates.push(sock);
                 }
+            }
+        }
+        for addr in ls_candidates {
+            if send_direct_livestatus_command(&addr, cmd.as_bytes())
+                .await
+                .is_ok()
+            {
+                self.invalidate_cache().await;
+                return Ok(true);
             }
         }
 
@@ -325,6 +347,40 @@ impl CmkClientManager {
             return Ok(false);
         }
 
+        // 2. Authenticated CGI Livestatus bridge (`cmk_excel?action=reschedule_discovery`)
+        let clean_base = normalize_base_url(&cfg.base_url);
+        let clean_site = cfg.site.trim_matches('/');
+        let qs = serde_urlencoded::to_string([("action", "reschedule_discovery"), ("host", host)])
+            .unwrap_or_default();
+        let bridge_url = if !clean_site.is_empty() && clean_base.ends_with(&format!("/{clean_site}"))
+        {
+            format!("{clean_base}/cmk_excel?{qs}")
+        } else if clean_site.is_empty() {
+            format!("{clean_base}/cmk_excel?{qs}")
+        } else {
+            format!("{clean_base}/{clean_site}/cmk_excel?{qs}")
+        };
+        let cred = format!("{} {}", cfg.username, cfg.secret);
+        let bridge_client = self.http_client(cfg.insecure_tls);
+        if let Ok(resp) = bridge_client
+            .post(&bridge_url)
+            .header("X-Cmk-Automation", &cred)
+            .header("Authorization", format!("Bearer {cred}"))
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<Value>().await {
+                    if body.get("status").and_then(|v| v.as_str()) == Some("ok") {
+                        self.invalidate_cache().await;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback: standard Checkmk REST API service_discovery_run
         let no_redir_client = Client::builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))

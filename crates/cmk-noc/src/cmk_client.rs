@@ -667,6 +667,8 @@ async fn fetch_via_rest_api(
                 device_category: "ENDPOINT".to_string(),
                 down_hw_crit: 0,
                 down_hw_warn: 0,
+                health_score: 0.0,
+                health_status: String::new(),
             });
         }
     }
@@ -1032,6 +1034,8 @@ fn build_snapshot_from_2d_rows(
             device_category: "ENDPOINT".to_string(),
             down_hw_crit: 0,
             down_hw_warn: 0,
+            health_score: 0.0,
+            health_status: String::new(),
         });
     }
 

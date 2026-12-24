@@ -283,6 +283,8 @@ pub fn generate_mock_snapshot(
             device_category: "INFRA".into(),
             down_hw_crit: 0,
             down_hw_warn: 0,
+            health_score: 0.0,
+            health_status: String::new(),
         },
         CmkHost {
             name: "srv-db-primary-01".into(),
@@ -307,6 +309,8 @@ pub fn generate_mock_snapshot(
             device_category: "INFRA".into(),
             down_hw_crit: 0,
             down_hw_warn: 0,
+            health_score: 0.0,
+            health_status: String::new(),
         },
         CmkHost {
             name: "pc-cabang-kediri-01".into(),
@@ -331,6 +335,8 @@ pub fn generate_mock_snapshot(
             device_category: "ENDPOINT".into(),
             down_hw_crit: 0,
             down_hw_warn: 0,
+            health_score: 0.0,
+            health_status: String::new(),
         },
         CmkHost {
             name: "pc-gudang-madiun-02".into(),
@@ -355,6 +361,8 @@ pub fn generate_mock_snapshot(
             device_category: "ENDPOINT".into(),
             down_hw_crit: 0,
             down_hw_warn: 0,
+            health_score: 0.0,
+            health_status: String::new(),
         },
         CmkHost {
             name: "rtr-cabang-blitar-01".into(),
@@ -379,6 +387,8 @@ pub fn generate_mock_snapshot(
             device_category: "INFRA".into(),
             down_hw_crit: 0,
             down_hw_warn: 0,
+            health_score: 0.0,
+            health_status: String::new(),
         },
     ];
 
@@ -495,6 +505,8 @@ mod tests {
                 device_category: "ENDPOINT".into(),
                 down_hw_crit: 0,
                 down_hw_warn: 0,
+                health_score: 0.0,
+                health_status: String::new(),
             },
             CmkHost {
                 name: "PDA-SALES-08".into(),
@@ -519,6 +531,8 @@ mod tests {
                 device_category: "ENDPOINT".into(),
                 down_hw_crit: 0,
                 down_hw_warn: 0,
+                health_score: 0.0,
+                health_status: String::new(),
             },
         ];
         let mut svcs = vec![
@@ -620,6 +634,8 @@ mod tests {
             device_category: "INFRA".into(),
             down_hw_crit: 0,
             down_hw_warn: 0,
+            health_score: 0.0,
+            health_status: String::new(),
         });
 
         let (alerts_infra, sum_infra) = build_alerts_and_summary(&hosts_with_infra, &svcs);

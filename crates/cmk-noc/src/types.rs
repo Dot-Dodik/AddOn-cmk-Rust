@@ -70,6 +70,13 @@ pub struct CmkHost {
     /// Count of WARNING services on DOWN endpoint restricted strictly to Health_Battery & Storage_Health
     #[serde(default)]
     pub down_hw_warn: u32,
+    /// Per-device Global Health score (0.0 - 100.0).
+    /// Online: all services. Offline ENDPOINT (PC/Laptop/PDA): only Health_Battery & Storage_Health. Offline INFRA: 0.0.
+    #[serde(default)]
+    pub health_score: f64,
+    /// "SEHAT" | "WASPADA" | "KRITIS" | "OFFLINE"
+    #[serde(default)]
+    pub health_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

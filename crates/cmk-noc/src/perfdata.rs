@@ -447,6 +447,10 @@ pub fn enrich_hosts_with_telemetry(
         host.down_hw_crit = 0;
         host.down_hw_warn = 0;
 
+        let (h_score, h_status) = compute_device_health(host, host_svcs);
+        host.health_score = h_score;
+        host.health_status = h_status.to_string();
+
         if host_svcs.is_empty() {
             continue;
         }
@@ -620,6 +624,71 @@ pub fn enrich_hosts_with_telemetry(
     }
 }
 
+/// Compute per-device Global Health score and status:
+/// - Online (`UP`): all services on the host.
+/// - Offline `INFRA` (24x7 network/server): 0.0 / "KRITIS".
+/// - Offline `ENDPOINT` (PC/Laptop/PDA): strictly ONLY `Health_Battery` & `Storage_Health` (`Health_Storage`).
+pub fn compute_device_health(host: &CmkHost, host_svcs: &[&CmkService]) -> (f64, &'static str) {
+    if host.state == crate::types::HostState::UP {
+        let total = host_svcs.len() as u32;
+        if total == 0 {
+            return (100.0, "SEHAT");
+        }
+        let mut ok = 0u32;
+        let mut warn = 0u32;
+        let mut crit = 0u32;
+        for svc in host_svcs {
+            match svc.state {
+                ServiceState::OK => ok += 1,
+                ServiceState::WARN => warn += 1,
+                ServiceState::CRIT => crit += 1,
+                ServiceState::UNKNOWN => {}
+            }
+        }
+        let score = round1(((ok as f64 + warn as f64 * 0.5) / total as f64 * 100.0).clamp(0.0, 100.0));
+        let status = if crit > 0 {
+            "KRITIS"
+        } else if warn > 0 || score < 92.0 {
+            "WASPADA"
+        } else {
+            "SEHAT"
+        };
+        return (score, status);
+    }
+
+    if host.device_category == "INFRA" {
+        return (0.0, "KRITIS");
+    }
+
+    let mut total = 0u32;
+    let mut ok = 0u32;
+    let mut warn = 0u32;
+    let mut crit = 0u32;
+    for svc in host_svcs {
+        if is_down_eligible_health_service(&svc.description) {
+            total += 1;
+            match svc.state {
+                ServiceState::OK => ok += 1,
+                ServiceState::WARN => warn += 1,
+                ServiceState::CRIT => crit += 1,
+                ServiceState::UNKNOWN => {}
+            }
+        }
+    }
+    if total == 0 {
+        return (100.0, "OFFLINE");
+    }
+    let score = round1(((ok as f64 + warn as f64 * 0.5) / total as f64 * 100.0).clamp(0.0, 100.0));
+    let status = if crit > 0 {
+        "KRITIS"
+    } else if warn > 0 || score < 92.0 {
+        "WASPADA"
+    } else {
+        "SEHAT"
+    };
+    (score, status)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +731,8 @@ mod tests {
                 device_category: "ENDPOINT".into(),
                 down_hw_crit: 0,
                 down_hw_warn: 0,
+                health_score: 0.0,
+                health_status: String::new(),
             },
             CmkHost {
                 name: "RTR-MIKROTIK-PUSAT".into(),
@@ -686,6 +757,8 @@ mod tests {
                 device_category: "ENDPOINT".into(),
                 down_hw_crit: 0,
                 down_hw_warn: 0,
+                health_score: 0.0,
+                health_status: String::new(),
             },
         ];
 
@@ -755,6 +828,87 @@ mod tests {
         assert_eq!(hosts[0].disk_type_label.as_deref(), Some("NVMe"));
         assert_eq!(hosts[0].latency_ms, Some(0.5));
         assert_eq!(hosts[0].device_category, "ENDPOINT");
+        assert_eq!(hosts[0].health_score, 100.0);
+        assert_eq!(hosts[0].health_status, "SEHAT");
         assert_eq!(hosts[1].device_category, "INFRA");
+        assert_eq!(hosts[1].health_score, 0.0);
+        assert_eq!(hosts[1].health_status, "KRITIS");
+    }
+
+    #[test]
+    fn computes_per_device_health_for_online_offline_endpoint_and_infra() {
+        let mk_host = |name: &str, state: HostState, cat: &str| CmkHost {
+            name: name.into(),
+            alias: name.into(),
+            address: "10.0.0.1".into(),
+            folder: "/".into(),
+            state,
+            acknowledged: false,
+            in_downtime: false,
+            output: String::new(),
+            last_check: String::new(),
+            state_age_seconds: 0,
+            services_ok: 0,
+            services_warn: 0,
+            services_crit: 0,
+            services_unknown: 0,
+            cpu_percent: None,
+            ram_percent: None,
+            disk_health_percent: None,
+            disk_type_label: None,
+            latency_ms: None,
+            device_category: cat.into(),
+            down_hw_crit: 0,
+            down_hw_warn: 0,
+            health_score: 0.0,
+            health_status: String::new(),
+        };
+        let mk_svc = |host: &str, desc: &str, st: ServiceState| CmkService {
+            id: format!("{host}:{desc}"),
+            host_name: host.into(),
+            description: desc.into(),
+            state: st,
+            acknowledged: false,
+            in_downtime: false,
+            output: String::new(),
+            perf_data: String::new(),
+            metrics: Vec::new(),
+            last_check: String::new(),
+            state_age_seconds: 0,
+            check_command: String::new(),
+        };
+
+        let mut hosts = vec![
+            mk_host("PC-UP", HostState::UP, "ENDPOINT"),
+            mk_host("PC-OFF-OK", HostState::DOWN, "ENDPOINT"),
+            mk_host("PC-OFF-BADBAT", HostState::DOWN, "ENDPOINT"),
+            mk_host("PC-OFF-NOHW", HostState::DOWN, "ENDPOINT"),
+            mk_host("RTR-OFF", HostState::DOWN, "INFRA"),
+        ];
+        let svcs = vec![
+            // PC-UP: 3 OK + 1 WARN = 87.5% WASPADA
+            mk_svc("PC-UP", "Info_CPU", ServiceState::OK),
+            mk_svc("PC-UP", "Info_RAM_Usage", ServiceState::OK),
+            mk_svc("PC-UP", "Storage_Health_NVME", ServiceState::OK),
+            mk_svc("PC-UP", "Ping_Gateway", ServiceState::WARN),
+            // PC-OFF-OK: CRIT non-hw ignored, Battery & Storage OK = 100.0% SEHAT
+            mk_svc("PC-OFF-OK", "Check_MK", ServiceState::CRIT),
+            mk_svc("PC-OFF-OK", "Health_Battery", ServiceState::OK),
+            mk_svc("PC-OFF-OK", "Storage_Health_SSD", ServiceState::OK),
+            // PC-OFF-BADBAT: Battery CRIT + Storage OK = 50.0% KRITIS
+            mk_svc("PC-OFF-BADBAT", "Health_Battery", ServiceState::CRIT),
+            mk_svc("PC-OFF-BADBAT", "Storage_Health_SSD", ServiceState::OK),
+            // PC-OFF-NOHW: only non-hw service = 100.0% OFFLINE
+            mk_svc("PC-OFF-NOHW", "Check_MK", ServiceState::CRIT),
+            // RTR-OFF: INFRA DOWN = 0.0% KRITIS
+            mk_svc("RTR-OFF", "PING", ServiceState::CRIT),
+        ];
+
+        enrich_hosts_with_telemetry(&mut hosts, &svcs, None);
+        assert_eq!((hosts[0].health_score, hosts[0].health_status.as_str()), (87.5, "WASPADA"));
+        assert_eq!((hosts[1].health_score, hosts[1].health_status.as_str()), (100.0, "SEHAT"));
+        assert_eq!((hosts[2].health_score, hosts[2].health_status.as_str()), (50.0, "KRITIS"));
+        assert_eq!((hosts[3].health_score, hosts[3].health_status.as_str()), (100.0, "OFFLINE"));
+        assert_eq!((hosts[4].health_score, hosts[4].health_status.as_str()), (0.0, "KRITIS"));
     }
 }

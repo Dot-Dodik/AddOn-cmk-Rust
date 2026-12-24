@@ -423,6 +423,8 @@ mod tests {
                     device_category: "ENDPOINT".into(),
                     down_hw_crit: 0,
                     down_hw_warn: 0,
+                    health_score: 100.0,
+                    health_status: "SEHAT".into(),
                 }],
                 services: vec![CmkService {
                     id: "SVC::PC-1::Check_MK Discovery".into(),

@@ -979,9 +979,11 @@
       const isInfra = h.deviceCategory === 'INFRA';
       const effCrit = (h.state === 'UP' || isInfra) ? h.servicesCrit : (h.downHwCrit || 0);
       const effWarn = (h.state === 'UP' || isInfra) ? h.servicesWarn : (h.downHwWarn || 0);
+      const ghScore = h.healthScore != null ? Number(h.healthScore) : 100;
+      const ghStatus = h.healthStatus || (h.state === 'UP' ? 'SEHAT' : (isInfra ? 'KRITIS' : 'OFFLINE'));
       const cardCls = h.state !== 'UP'
-        ? (isInfra ? 'st-down' : (effCrit > 0 ? 'st-crit' : 'st-offline'))
-        : (effCrit > 0 ? 'st-crit' : (effWarn > 0 ? 'st-warn' : ''));
+        ? (isInfra ? 'st-down' : (ghStatus === 'KRITIS' ? 'st-crit' : (ghStatus === 'WASPADA' ? 'st-warn' : 'st-offline')))
+        : (ghStatus === 'KRITIS' ? 'st-crit' : (ghStatus === 'WASPADA' ? 'st-warn' : ''));
       const catPill = isInfra
         ? '<span class="pill badge-info mono" title="Perangkat Jaringan / Infrastruktur 24x7">NET</span>'
         : '';
@@ -997,8 +999,6 @@
       const diskLbl = rawDiskLbl === 'SSD/HDD' ? 'DISK' : rawDiskLbl;
       const diskTxt = h.diskHealthPercent != null ? h.diskHealthPercent.toFixed(0) + '%' : '-';
       const rttTxt = fmtRtt(h.latencyMs);
-      const ghScore = h.healthScore != null ? Number(h.healthScore) : 100;
-      const ghStatus = h.healthStatus || (h.state === 'UP' ? 'SEHAT' : (isInfra ? 'KRITIS' : 'OFFLINE'));
       const ghColor = ghStatus === 'KRITIS'
         ? 'var(--crit)'
         : (ghStatus === 'WASPADA' ? 'var(--warn)' : (ghStatus === 'OFFLINE' ? 'var(--text-muted)' : 'var(--ok)'));

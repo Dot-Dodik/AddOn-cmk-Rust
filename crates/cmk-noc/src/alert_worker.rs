@@ -11,7 +11,7 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 const DISCOVERY_BOOT_DELAY: Duration = Duration::from_secs(120);
-const DISCOVERY_COOLDOWN: Duration = Duration::from_secs(600);
+const DISCOVERY_COOLDOWN: Duration = Duration::from_secs(3600);
 const DISCOVERY_MAX_PER_CYCLE: usize = 3;
 
 #[derive(Debug, Default)]
@@ -133,7 +133,10 @@ pub fn spawn_alert_worker(
 
 async fn run_auto_discovery_cycle(cmk: &CmkClientManager, tracker: &mut DiscoveryTracker) {
     let snapshot = cmk.get_snapshot(false).await;
-    if snapshot.connection.mode != "live" || !snapshot.connection.has_secret {
+    let has_livestatus_cmd = std::env::var("CMK_LIVESTATUS_ADDR")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if snapshot.connection.mode != "live" || (!snapshot.connection.has_secret && !has_livestatus_cmd) {
         return;
     }
     let due_hosts = tracker.observe_and_collect_due(&snapshot, Instant::now());
@@ -455,18 +458,18 @@ mod tests {
         );
         assert_eq!(due, vec!["PC-1"]);
 
-        // Still suppressed by 10-minute cooldown even if Discovery times out
+        // Still suppressed by 60-minute cooldown even if Discovery times out
         assert!(tracker
             .observe_and_collect_due(
                 &make_snap(HostState::UP, ServiceState::CRIT, "(Service Check Timed Out)"),
-                t0 + Duration::from_secs(200),
+                t0 + Duration::from_secs(1000),
             )
             .is_empty());
 
         // Triggers again after cooldown expires when still timed out
         let due_after_cd = tracker.observe_and_collect_due(
             &make_snap(HostState::UP, ServiceState::CRIT, "(Service Check Timed Out)"),
-            t0 + Duration::from_secs(800),
+            t0 + Duration::from_secs(3800),
         );
         assert_eq!(due_after_cd, vec!["PC-1"]);
     }

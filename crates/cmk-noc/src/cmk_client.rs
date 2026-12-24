@@ -295,19 +295,44 @@ impl CmkClientManager {
         Ok(())
     }
 
-    /// Memicu refresh service discovery Checkmk (`mode: "refresh"`) tanpa mengubah service aktif.
-    /// Mengembalikan `Ok(true)` jika dipicu, `Ok(false)` jika mode mock/tanpa secret.
+    /// Memicu recheck `Check_MK Discovery`:
+    /// 1. Jika `CMK_LIVESTATUS_ADDR` diset, kirim `SCHEDULE_FORCED_SVC_CHECK` langsung ke core Nagios/Livestatus.
+    /// 2. Fallback: panggil REST API `service_discovery_run` (`mode: "refresh"`) TANPA mengikuti redirect `wait-for-completion`.
+    /// Mengembalikan `Ok(true)` jika dipicu, `Ok(false)` jika mode mock/tanpa akses.
     pub async fn trigger_service_discovery(&self, host_name: &str) -> Result<bool, String> {
         let host = host_name.trim();
-        if host.is_empty() {
+        if host.is_empty() || host.contains([';', '\r', '\n']) {
             return Ok(false);
         }
         let cfg = self.get_effective_config().await;
-        if cfg.mode == "mock" || cfg.base_url.is_empty() || cfg.secret.is_empty() {
+        if cfg.mode == "mock" {
             return Ok(false);
         }
 
-        let client = self.http_client(cfg.insecure_tls);
+        if let Ok(ls_addr) = std::env::var("CMK_LIVESTATUS_ADDR") {
+            let addr = ls_addr.trim();
+            if !addr.is_empty() {
+                let now = Utc::now().timestamp().max(0);
+                let cmd = format!("COMMAND [{now}] SCHEDULE_FORCED_SVC_CHECK;{host};Check_MK Discovery;{now}\n\n");
+                if send_direct_livestatus_command(addr, cmd.as_bytes()).await.is_ok() {
+                    self.invalidate_cache().await;
+                    return Ok(true);
+                }
+            }
+        }
+
+        if cfg.base_url.is_empty() || cfg.secret.is_empty() {
+            return Ok(false);
+        }
+
+        let no_redir_client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .danger_accept_invalid_certs(cfg.insecure_tls)
+            .build()
+            .map_err(|e| format!("Gagal membuat HTTP client discovery: {e}"))?;
+
         let api_base = build_api_base_url(&cfg.base_url, &cfg.site);
         let auth = format!("Bearer {} {}", cfg.username, cfg.secret);
         let endpoint = format!("{api_base}/domain-types/service_discovery_run/actions/start/invoke");
@@ -316,7 +341,7 @@ impl CmkClientManager {
             "mode": "refresh"
         });
 
-        let resp = client
+        let resp = no_redir_client
             .post(&endpoint)
             .header("Authorization", auth)
             .header("Accept", "application/json")
@@ -325,8 +350,9 @@ impl CmkClientManager {
             .await
             .map_err(|e| format!("Gagal menghubungi REST API discovery Checkmk: {e}"))?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
+        let status = resp.status();
+        // Checkmk 2.x mengembalikan 302/303 ke wait-for-completion saat background job berhasil dimulai.
+        if !status.is_success() && !status.is_redirection() {
             let body = resp.text().await.unwrap_or_default();
             return Err(format!(
                 "Service discovery ditolak Checkmk untuk '{host}' (HTTP {status}): {}",
@@ -733,6 +759,44 @@ async fn fetch_via_rest_api(
         services,
         alerts,
     })
+}
+
+async fn send_direct_livestatus_command(addr: &str, cmd: &[u8]) -> Result<(), String> {
+    let io_timeout = Duration::from_secs(5);
+    #[cfg(unix)]
+    if addr.starts_with('/') {
+        let mut stream = tokio::time::timeout(io_timeout, tokio::net::UnixStream::connect(addr))
+            .await
+            .map_err(|_| "Timeout koneksi Unix socket Livestatus".to_string())?
+            .map_err(|e| format!("Gagal terhubung ke Unix socket Livestatus ({addr}): {e}"))?;
+        stream
+            .write_all(cmd)
+            .await
+            .map_err(|e| format!("Gagal mengirim perintah Livestatus: {e}"))?;
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
+
+    let port: u16 = std::env::var("CMK_LIVESTATUS_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(6557);
+    let target = if addr.contains(':') {
+        addr.to_string()
+    } else {
+        format!("{addr}:{port}")
+    };
+    let mut stream = tokio::time::timeout(io_timeout, tokio::net::TcpStream::connect(&target))
+        .await
+        .map_err(|_| format!("Timeout koneksi TCP Livestatus ke {target}"))?
+        .map_err(|e| format!("Gagal terhubung ke TCP Livestatus ({target}): {e}"))?;
+    let _ = stream.set_nodelay(true);
+    stream
+        .write_all(cmd)
+        .await
+        .map_err(|e| format!("Gagal mengirim perintah Livestatus: {e}"))?;
+    let _ = stream.shutdown().await;
+    Ok(())
 }
 
 async fn query_direct_livestatus_json(addr: &str, lql: &str) -> Result<Value, String> {

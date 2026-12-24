@@ -501,6 +501,7 @@ pub fn enrich_hosts_with_telemetry(
             if host.ram_percent.is_none()
                 && !desc_l.contains("health_ram")
                 && (desc_l == "info_ram_usage"
+                    || desc_l == "ram_usage"
                     || desc_l == "memory"
                     || desc_l == "ram"
                     || desc_l.starts_with("memory and pagefile")
@@ -654,66 +655,164 @@ fn status_from_score(score: f64) -> &'static str {
     }
 }
 
-/// Compute per-device Global Health score and status (Option A — score & label 100% aligned):
+fn is_battery_service(desc_l: &str) -> bool {
+    desc_l == "health_battery" || desc_l == "battery_health"
+}
+
+fn is_battery_on_ac(output: &str) -> bool {
+    let out_l = output.to_ascii_lowercase();
+    if out_l.contains("discharging") {
+        return false;
+    }
+    out_l.contains("ac power")
+        || out_l.contains("charging")
+        || out_l.contains("fully-charged")
+        || out_l.contains("full")
+        || out_l.contains("pending-charge")
+        || out_l.contains("plugged")
+}
+
+fn is_storage_health_service(desc_l: &str) -> bool {
+    desc_l.starts_with("health_storage")
+        || desc_l.starts_with("storage_health")
+        || desc_l.starts_with("disk_health")
+        || desc_l.starts_with("smart")
+}
+
+fn is_temp_history_service(desc_l: &str) -> bool {
+    desc_l == "cpu_info"
+        || desc_l == "info_cpu"
+        || desc_l.contains("fan_health")
+        || desc_l.contains("health_fan")
+        || desc_l.contains("cpu_temp")
+        || desc_l.contains("thermal")
+        || desc_l.starts_with("temperature")
+}
+
+fn is_ram_usage_service(desc_l: &str) -> bool {
+    !desc_l.contains("health_ram")
+        && !desc_l.contains("ram_health")
+        && (desc_l == "ram_usage"
+            || desc_l == "info_ram_usage"
+            || desc_l == "memory"
+            || desc_l == "ram"
+            || desc_l.starts_with("memory and pagefile")
+            || desc_l.starts_with("memory used"))
+}
+
+fn is_cpu_util_service(desc_l: &str) -> bool {
+    desc_l == "cpu_info"
+        || desc_l == "info_cpu"
+        || desc_l.starts_with("cpu utilization")
+        || desc_l == "cpu load"
+}
+
+/// Returns true for the 5 last-check history signals used to score offline endpoint devices:
+/// battery, SSD/HDD health, temperature/fan, RAM usage, and CPU utilization.
+pub fn is_offline_device_health_service(description: &str) -> bool {
+    let d = description.trim().to_ascii_lowercase();
+    is_battery_service(&d)
+        || is_storage_health_service(&d)
+        || is_temp_history_service(&d)
+        || is_ram_usage_service(&d)
+        || is_cpu_util_service(&d)
+}
+
+fn extract_component_health_pct(svc: &CmkService) -> f64 {
+    let desc_l = svc.description.trim().to_ascii_lowercase();
+    if is_battery_service(&desc_l) {
+        return svc
+            .metrics
+            .iter()
+            .find(|m| m.label.eq_ignore_ascii_case("health"))
+            .map(|m| m.value.clamp(0.0, 100.0))
+            .or_else(|| extract_percent_after_keyword(&svc.output, "health"))
+            .unwrap_or_else(|| match svc.state {
+                ServiceState::OK => 100.0,
+                ServiceState::WARN => 70.0,
+                ServiceState::CRIT => 35.0,
+                ServiceState::UNKNOWN => 100.0,
+            });
+    }
+    if is_storage_health_service(&desc_l) {
+        return svc
+            .metrics
+            .iter()
+            .find(|m| {
+                let l = m.label.to_ascii_lowercase();
+                l == "health" || l == "disk_health" || l == "life_remaining" || l == "wear"
+            })
+            .map(|m| m.value.clamp(0.0, 100.0))
+            .or_else(|| extract_percent_after_keyword(&svc.output, "health"))
+            .or_else(|| extract_percent_after_keyword(&svc.output, "kesehatan"))
+            .unwrap_or_else(|| match svc.state {
+                ServiceState::OK => 100.0,
+                ServiceState::WARN => 75.0,
+                ServiceState::CRIT => 25.0,
+                ServiceState::UNKNOWN => 100.0,
+            });
+    }
+    match svc.state {
+        ServiceState::OK => 100.0,
+        ServiceState::WARN => 75.0,
+        ServiceState::CRIT => 25.0,
+        ServiceState::UNKNOWN => 100.0,
+    }
+}
+
+/// Compute per-device health score (`Kesehatan Device`) and status:
 /// - Thresholds: `>= 85.0` = `SEHAT`, `65.0..85.0` = `WASPADA`, `< 65.0` = `KRITIS`.
-/// - Hardware `CRIT` (`Storage_Health`, `Health_Battery`, `Health_RAM`, `Fan`, `CPU`) caps score `< 65%` (`KRITIS`).
-/// - Hardware `WARN` caps score `<= 82%` (`WASPADA`).
-/// - Single non-hardware `CRIT` on `ENDPOINT` (e.g. transient Ping/Discovery) lands in `66..78%` (`WASPADA`), while 3+ non-hw `CRIT` or any `INFRA` `CRIT` drops `< 65%` (`KRITIS`).
-/// - Offline `ENDPOINT`: strictly evaluates ONLY `Health_Battery` & `Storage_Health` (`OFFLINE` 100% if neither exists).
+/// - Offline `INFRA` = `(0.0, "KRITIS")`.
+/// - Offline `ENDPOINT`: evaluated strictly from last-check history of the 5 signals
+///   (battery, SSD/HDD, temperature/fan, RAM usage, CPU utilization); `(100.0, "OFFLINE")` if none exist.
+/// - Special rule: when ONLY `Health_Battery` is `CRIT` on AC power on an endpoint, score is `72.0` (`WASPADA`),
+///   slightly reduced by any other `WARN`.
+/// - General formula: `0.45 * svc_ratio + 0.55 * hw_avg` (or `svc_ratio` if no hw services),
+///   minus proportional penalties and band alignment so score & status always match.
 pub fn compute_device_health(host: &CmkHost, host_svcs: &[&CmkService]) -> (f64, &'static str) {
     let is_infra = host.device_category == "INFRA";
 
-    if host.state != crate::types::HostState::UP {
+    let eligible: Vec<&CmkService> = if host.state != crate::types::HostState::UP {
         if is_infra {
             return (0.0, "KRITIS");
         }
-        let mut total = 0u32;
-        let mut ok = 0u32;
-        let mut hw_warn = 0u32;
-        let mut hw_crit = 0u32;
-        for svc in host_svcs {
-            if is_down_eligible_health_service(&svc.description) {
-                total += 1;
-                match svc.state {
-                    ServiceState::OK => ok += 1,
-                    ServiceState::WARN => hw_warn += 1,
-                    ServiceState::CRIT => hw_crit += 1,
-                    ServiceState::UNKNOWN => {}
-                }
-            }
-        }
-        if total == 0 {
+        let filtered: Vec<&CmkService> = host_svcs
+            .iter()
+            .copied()
+            .filter(|s| is_offline_device_health_service(&s.description))
+            .collect();
+        if filtered.is_empty() {
             return (100.0, "OFFLINE");
         }
-        let mut score = (ok as f64 + hw_warn as f64 * 0.5) / total as f64 * 100.0;
-        if hw_crit > 0 {
-            let mut cap = (55.0 - ((hw_crit - 1) as f64) * 20.0).max(5.0);
-            if let Some(d) = host.disk_health_percent {
-                if d < 65.0 {
-                    cap = cap.min(35.0 + d * 0.3);
-                }
-            }
-            score = score.min(cap);
-        } else if hw_warn > 0 {
-            score = score.min(82.0 - ((hw_warn - 1) as f64) * 7.0);
+        filtered
+    } else {
+        if host_svcs.is_empty() {
+            return (100.0, "SEHAT");
         }
-        let score = round1(score.clamp(0.0, 100.0));
-        return (score, status_from_score(score));
-    }
+        host_svcs.to_vec()
+    };
 
-    let total = host_svcs.len() as u32;
-    if total == 0 {
-        return (100.0, "SEHAT");
-    }
-
+    let total = eligible.len() as u32;
     let mut ok = 0u32;
     let mut hw_warn = 0u32;
     let mut other_warn = 0u32;
-    let mut hw_crit = 0u32;
+    let mut non_bat_hw_crit = 0u32;
+    let mut bat_ac_crit = 0u32;
+    let mut bat_unplugged_crit = 0u32;
     let mut other_crit = 0u32;
+    let mut hw_count = 0u32;
+    let mut hw_sum = 0.0f64;
 
-    for svc in host_svcs {
+    for svc in &eligible {
+        let desc_l = svc.description.trim().to_ascii_lowercase();
+        let is_bat = is_battery_service(&desc_l);
         let is_hw = is_critical_hardware_service(&svc.description);
+
+        if is_hw {
+            hw_count += 1;
+            hw_sum += extract_component_health_pct(svc);
+        }
+
         match svc.state {
             ServiceState::OK => ok += 1,
             ServiceState::WARN => {
@@ -724,8 +823,14 @@ pub fn compute_device_health(host: &CmkHost, host_svcs: &[&CmkService]) -> (f64,
                 }
             }
             ServiceState::CRIT => {
-                if is_hw {
-                    hw_crit += 1;
+                if is_bat {
+                    if is_battery_on_ac(&svc.output) {
+                        bat_ac_crit += 1;
+                    } else {
+                        bat_unplugged_crit += 1;
+                    }
+                } else if is_hw {
+                    non_bat_hw_crit += 1;
                 } else {
                     other_crit += 1;
                 }
@@ -734,34 +839,54 @@ pub fn compute_device_health(host: &CmkHost, host_svcs: &[&CmkService]) -> (f64,
         }
     }
 
-    let warn_total = hw_warn + other_warn;
-    let base_ratio = (ok as f64 + warn_total as f64 * 0.5) / total as f64 * 100.0;
-    let penalty_score = 100.0
-        - (hw_crit as f64) * 45.0
-        - (other_crit as f64) * (if is_infra { 40.0 } else { 20.0 })
-        - (hw_warn as f64) * 18.0
-        - (other_warn as f64) * 8.0;
-    let mut score = base_ratio.min(penalty_score);
+    if !is_infra
+        && non_bat_hw_crit == 0
+        && bat_unplugged_crit == 0
+        && other_crit == 0
+        && bat_ac_crit > 0
+    {
+        let score = round1((72.0 - hw_warn as f64 * 3.0 - other_warn as f64 * 1.5).clamp(65.0, 72.0));
+        return (score, status_from_score(score));
+    }
 
-    if hw_crit > 0 {
-        let mut cap = (55.0 - ((hw_crit - 1) as f64) * 15.0 - (other_crit as f64) * 5.0).max(5.0);
-        if let Some(d) = host.disk_health_percent {
-            if d < 65.0 {
-                cap = cap.min(30.0 + d * 0.35);
-            }
+    let warn_total = hw_warn + other_warn;
+    let svc_ratio = (ok as f64 + warn_total as f64 * 0.5) / total as f64 * 100.0;
+    let mut score = if hw_count > 0 {
+        let hw_avg = hw_sum / hw_count as f64;
+        0.45 * svc_ratio + 0.55 * hw_avg
+    } else {
+        svc_ratio
+    };
+
+    if non_bat_hw_crit > 0 {
+        score -= 14.0 + (non_bat_hw_crit - 1) as f64 * 10.0;
+    }
+    if bat_unplugged_crit > 0 {
+        score -= 14.0 + (bat_unplugged_crit - 1) as f64 * 8.0;
+    }
+    if bat_ac_crit > 0 {
+        score -= bat_ac_crit as f64 * 8.0;
+    }
+    if other_crit > 0 {
+        score -= other_crit as f64 * if is_infra { 35.0 } else { 14.0 };
+    }
+    score -= hw_warn as f64 * 5.0 + other_warn as f64 * 2.5;
+
+    let hard_hw_crit = non_bat_hw_crit + bat_unplugged_crit;
+    if hard_hw_crit > 0 {
+        score = score.min(58.0);
+        if svc_ratio >= 75.0 {
+            score = score.max(35.0);
         }
-        score = score.min(cap);
     } else if other_crit > 0 {
         if is_infra {
-            let cap = (60.0 - ((other_crit - 1) as f64) * 12.0).max(10.0);
-            score = score.min(cap);
+            score = score.min((60.0 - (other_crit - 1) as f64 * 12.0).max(10.0));
         } else if other_crit == 1 {
-            score = score.clamp(66.0, 78.0);
+            score = score.clamp(68.0, 78.0);
         } else if other_crit == 2 {
-            score = score.clamp(65.0, 68.0);
+            score = score.clamp(65.0, 70.0);
         } else {
-            let cap = (58.0 - ((other_crit - 3) as f64) * 10.0).max(15.0);
-            score = score.min(cap);
+            score = score.min((58.0 - (other_crit - 3) as f64 * 8.0).max(20.0));
         }
     } else if hw_warn > 0 {
         score = score.min(82.0);
@@ -910,7 +1035,7 @@ mod tests {
         assert_eq!(hosts[0].disk_type_label.as_deref(), Some("NVMe"));
         assert_eq!(hosts[0].latency_ms, Some(0.5));
         assert_eq!(hosts[0].device_category, "ENDPOINT");
-        assert_eq!(hosts[0].health_score, 100.0);
+        assert_eq!(hosts[0].health_score, 98.9);
         assert_eq!(hosts[0].health_status, "SEHAT");
         assert_eq!(hosts[1].device_category, "INFRA");
         assert_eq!(hosts[1].health_score, 0.0);
@@ -959,70 +1084,188 @@ mod tests {
             state_age_seconds: 0,
             check_command: String::new(),
         };
+        let mk_svc_out = |host: &str, desc: &str, st: ServiceState, out: &str| {
+            let mut s = mk_svc(host, desc, st);
+            s.output = out.into();
+            s
+        };
 
         let mut hosts = vec![
-            mk_host("PC-UP-1WARN", HostState::UP, "ENDPOINT"),
-            mk_host("PC-UP-2WARN", HostState::UP, "ENDPOINT"),
+            mk_host("BCPKDR-CORDDLV-SATRIYO", HostState::UP, "ENDPOINT"),
+            mk_host("LAPTOP-BAT-AC-ONLY", HostState::UP, "ENDPOINT"),
             mk_host("PC-UP-1NONHW-CRIT", HostState::UP, "ENDPOINT"),
-            mk_host("PC-UP-HW-CRIT", HostState::UP, "ENDPOINT"),
-            mk_host("PC-OFF-OK", HostState::DOWN, "ENDPOINT"),
-            mk_host("PC-OFF-BADBAT", HostState::DOWN, "ENDPOINT"),
-            mk_host("PC-OFF-NOHW", HostState::DOWN, "ENDPOINT"),
+            mk_host("PC-OFF-5SIG-OK", HostState::DOWN, "ENDPOINT"),
+            mk_host("PC-OFF-BAD-SSD", HostState::DOWN, "ENDPOINT"),
+            mk_host("PC-OFF-BADBAT-UNPLUG", HostState::DOWN, "ENDPOINT"),
+            mk_host("PC-OFF-BADBAT-AC", HostState::DOWN, "ENDPOINT"),
+            mk_host("PC-OFF-NO5SIG", HostState::DOWN, "ENDPOINT"),
             mk_host("RTR-OFF", HostState::DOWN, "INFRA"),
         ];
-        let svcs = vec![
-            // PC-UP-1WARN: 9 OK + 1 non-hw WARN -> >= 85% SEHAT
-            mk_svc("PC-UP-1WARN", "Info_CPU", ServiceState::OK),
-            mk_svc("PC-UP-1WARN", "Info_RAM_Usage", ServiceState::OK),
-            mk_svc("PC-UP-1WARN", "Storage_Health_NVME", ServiceState::OK),
-            mk_svc("PC-UP-1WARN", "S4", ServiceState::OK),
-            mk_svc("PC-UP-1WARN", "S5", ServiceState::OK),
-            mk_svc("PC-UP-1WARN", "S6", ServiceState::OK),
-            mk_svc("PC-UP-1WARN", "S7", ServiceState::OK),
-            mk_svc("PC-UP-1WARN", "S8", ServiceState::OK),
-            mk_svc("PC-UP-1WARN", "S9", ServiceState::OK),
-            mk_svc("PC-UP-1WARN", "Check_MK Discovery", ServiceState::WARN),
-            // PC-UP-2WARN: 8 OK + 2 non-hw WARN -> 65..84.9% WASPADA
-            mk_svc("PC-UP-2WARN", "S1", ServiceState::OK),
-            mk_svc("PC-UP-2WARN", "S2", ServiceState::OK),
-            mk_svc("PC-UP-2WARN", "S3", ServiceState::OK),
-            mk_svc("PC-UP-2WARN", "S4", ServiceState::OK),
-            mk_svc("PC-UP-2WARN", "S5", ServiceState::OK),
-            mk_svc("PC-UP-2WARN", "S6", ServiceState::OK),
-            mk_svc("PC-UP-2WARN", "S7", ServiceState::OK),
-            mk_svc("PC-UP-2WARN", "S8", ServiceState::OK),
-            mk_svc("PC-UP-2WARN", "Ping_Gateway", ServiceState::WARN),
-            mk_svc("PC-UP-2WARN", "Check_MK Discovery", ServiceState::WARN),
-            // PC-UP-1NONHW-CRIT: 3 OK + 1 non-hw CRIT -> 65..84.9% WASPADA (never 96% KRITIS!)
+        let mut svcs = vec![
+            // Case 1: BCPKDR-CORDDLV-SATRIYO-like laptop (22 OK, 1 Memory WARN, 1 HDD 0% CRIT, 1 AC Battery 38% CRIT)
+            mk_svc_out(
+                "BCPKDR-CORDDLV-SATRIYO",
+                "Health_Battery",
+                ServiceState::CRIT,
+                "Status Battery : AC power (Not Charging / Full) | Health : 38% | Battery Level : 98%",
+            ),
+            mk_svc_out(
+                "BCPKDR-CORDDLV-SATRIYO",
+                "Storage_Health_ST9320325AS",
+                ServiceState::CRIT,
+                "Status : CRITICAL | Type: HDD (Mekanik) (320 GB) | Health: 0% | Bad Sector: 59",
+            ),
+            mk_svc("BCPKDR-CORDDLV-SATRIYO", "Memory", ServiceState::WARN),
+            mk_svc_out(
+                "BCPKDR-CORDDLV-SATRIYO",
+                "Storage_Health_V-GEN09SM22AR128SDK 128GB",
+                ServiceState::OK,
+                "Status : OK | Type: SSD Sata (128 GB) | Health: 96%",
+            ),
+            mk_svc("BCPKDR-CORDDLV-SATRIYO", "FAN_Health", ServiceState::OK),
+            mk_svc("BCPKDR-CORDDLV-SATRIYO", "Health_RAM", ServiceState::OK),
+            mk_svc("BCPKDR-CORDDLV-SATRIYO", "CPU_Info", ServiceState::OK),
+            mk_svc_out(
+                "BCPKDR-CORDDLV-SATRIYO",
+                "RAM_Usage",
+                ServiceState::OK,
+                "Status : OK | Used: 83% | Used Space: 6.52 GB",
+            ),
+        ];
+        for i in 1..=17 {
+            svcs.push(mk_svc(
+                "BCPKDR-CORDDLV-SATRIYO",
+                &format!("Svc_{i}"),
+                ServiceState::OK,
+            ));
+        }
+
+        // Case 2: Battery-only CRIT on AC power -> exact 72.0% WASPADA
+        svcs.extend([
+            mk_svc_out(
+                "LAPTOP-BAT-AC-ONLY",
+                "Health_Battery",
+                ServiceState::CRIT,
+                "Status Battery : AC power (Not Charging / Full) | Health : 38%",
+            ),
+            mk_svc_out(
+                "LAPTOP-BAT-AC-ONLY",
+                "Storage_Health_SSD",
+                ServiceState::OK,
+                "Health: 98%",
+            ),
+            mk_svc("LAPTOP-BAT-AC-ONLY", "RAM_Usage", ServiceState::OK),
+            mk_svc("LAPTOP-BAT-AC-ONLY", "CPU_Info", ServiceState::OK),
+            mk_svc("LAPTOP-BAT-AC-ONLY", "FAN_Health", ServiceState::OK),
+        ]);
+
+        // Case 3: Single non-hw CRIT on UP endpoint -> WASPADA
+        svcs.extend([
             mk_svc("PC-UP-1NONHW-CRIT", "Storage_Health_NVME", ServiceState::OK),
             mk_svc("PC-UP-1NONHW-CRIT", "Info_CPU", ServiceState::OK),
             mk_svc("PC-UP-1NONHW-CRIT", "Info_RAM_Usage", ServiceState::OK),
             mk_svc("PC-UP-1NONHW-CRIT", "Ping_8.8.8.8", ServiceState::CRIT),
-            // PC-UP-HW-CRIT: 2 OK + Storage_Health CRIT -> < 65% KRITIS
-            mk_svc("PC-UP-HW-CRIT", "Info_CPU", ServiceState::OK),
-            mk_svc("PC-UP-HW-CRIT", "Info_RAM_Usage", ServiceState::OK),
-            mk_svc("PC-UP-HW-CRIT", "Storage_Health_HDD", ServiceState::CRIT),
-            // PC-OFF-OK: CRIT non-hw ignored, Battery & Storage OK = 100.0% SEHAT
-            mk_svc("PC-OFF-OK", "Check_MK", ServiceState::CRIT),
-            mk_svc("PC-OFF-OK", "Health_Battery", ServiceState::OK),
-            mk_svc("PC-OFF-OK", "Storage_Health_SSD", ServiceState::OK),
-            // PC-OFF-BADBAT: Battery CRIT + Storage OK = < 65% KRITIS
-            mk_svc("PC-OFF-BADBAT", "Health_Battery", ServiceState::CRIT),
-            mk_svc("PC-OFF-BADBAT", "Storage_Health_SSD", ServiceState::OK),
-            // PC-OFF-NOHW: only non-hw service = 100.0% OFFLINE
-            mk_svc("PC-OFF-NOHW", "Check_MK", ServiceState::CRIT),
-            // RTR-OFF: INFRA DOWN = 0.0% KRITIS
-            mk_svc("RTR-OFF", "PING", ServiceState::CRIT),
-        ];
+        ]);
+
+        // Case 4: Offline PC evaluated strictly from the 5 history signals
+        // 4a: non-5-signal CRIT ignored, all 5 signals OK -> 100.0% SEHAT
+        svcs.extend([
+            mk_svc("PC-OFF-5SIG-OK", "Check_MK", ServiceState::CRIT),
+            mk_svc("PC-OFF-5SIG-OK", "Ping_Gateway", ServiceState::CRIT),
+            mk_svc("PC-OFF-5SIG-OK", "Health_Battery", ServiceState::OK),
+            mk_svc("PC-OFF-5SIG-OK", "Storage_Health_SSD", ServiceState::OK),
+            mk_svc("PC-OFF-5SIG-OK", "FAN_Health", ServiceState::OK),
+            mk_svc("PC-OFF-5SIG-OK", "RAM_Usage", ServiceState::OK),
+            mk_svc("PC-OFF-5SIG-OK", "CPU utilization", ServiceState::OK),
+        ]);
+        // 4b: offline SSD CRIT -> < 65.0 KRITIS
+        svcs.extend([
+            mk_svc("PC-OFF-BAD-SSD", "Check_MK", ServiceState::CRIT),
+            mk_svc_out(
+                "PC-OFF-BAD-SSD",
+                "Storage_Health_HDD",
+                ServiceState::CRIT,
+                "Health: 10%",
+            ),
+            mk_svc("PC-OFF-BAD-SSD", "RAM_Usage", ServiceState::OK),
+            mk_svc("PC-OFF-BAD-SSD", "CPU_Info", ServiceState::OK),
+        ]);
+        // 4c: offline unplugged battery CRIT -> < 65.0 KRITIS
+        svcs.extend([
+            mk_svc_out(
+                "PC-OFF-BADBAT-UNPLUG",
+                "Health_Battery",
+                ServiceState::CRIT,
+                "Status Battery : Discharging | Health : 25%",
+            ),
+            mk_svc("PC-OFF-BADBAT-UNPLUG", "Storage_Health_SSD", ServiceState::OK),
+        ]);
+        // 4d: offline AC battery-only CRIT -> 72.0% WASPADA
+        svcs.extend([
+            mk_svc("PC-OFF-BADBAT-AC", "Check_MK", ServiceState::CRIT),
+            mk_svc_out(
+                "PC-OFF-BADBAT-AC",
+                "Health_Battery",
+                ServiceState::CRIT,
+                "Status Battery : AC power (Not Charging / Full) | Health : 38%",
+            ),
+            mk_svc("PC-OFF-BADBAT-AC", "Storage_Health_SSD", ServiceState::OK),
+            mk_svc("PC-OFF-BADBAT-AC", "CPU_Info", ServiceState::OK),
+            mk_svc("PC-OFF-BADBAT-AC", "RAM_Usage", ServiceState::OK),
+        ]);
+        // 4e: no 5-signal history (only Check_MK & Health_RAM excluded) -> 100.0% OFFLINE
+        svcs.extend([
+            mk_svc("PC-OFF-NO5SIG", "Check_MK", ServiceState::CRIT),
+            mk_svc("PC-OFF-NO5SIG", "Health_RAM", ServiceState::CRIT),
+        ]);
+        // Case 5: Offline INFRA -> 0.0% KRITIS
+        svcs.push(mk_svc("RTR-OFF", "PING", ServiceState::CRIT));
 
         enrich_hosts_with_telemetry(&mut hosts, &svcs, None);
-        assert!(hosts[0].health_score >= 85.0 && hosts[0].health_status == "SEHAT");
-        assert!(hosts[1].health_score >= 65.0 && hosts[1].health_score < 85.0 && hosts[1].health_status == "WASPADA");
-        assert!(hosts[2].health_score >= 65.0 && hosts[2].health_score < 85.0 && hosts[2].health_status == "WASPADA");
-        assert!(hosts[3].health_score < 65.0 && hosts[3].health_status == "KRITIS");
-        assert_eq!((hosts[4].health_score, hosts[4].health_status.as_str()), (100.0, "SEHAT"));
-        assert!(hosts[5].health_score < 65.0 && hosts[5].health_status == "KRITIS");
-        assert_eq!((hosts[6].health_score, hosts[6].health_status.as_str()), (100.0, "OFFLINE"));
-        assert_eq!((hosts[7].health_score, hosts[7].health_status.as_str()), (0.0, "KRITIS"));
+
+        assert!(
+            (50.0..=58.5).contains(&hosts[0].health_score) && hosts[0].health_status == "KRITIS",
+            "BCPKDR-CORDDLV-SATRIYO got {} {}",
+            hosts[0].health_score,
+            hosts[0].health_status
+        );
+        assert_eq!(hosts[0].ram_percent, Some(83.0));
+        assert_eq!(
+            (hosts[1].health_score, hosts[1].health_status.as_str()),
+            (72.0, "WASPADA")
+        );
+        assert!(
+            hosts[2].health_score >= 65.0
+                && hosts[2].health_score < 85.0
+                && hosts[2].health_status == "WASPADA"
+        );
+        assert_eq!(
+            (hosts[3].health_score, hosts[3].health_status.as_str()),
+            (100.0, "SEHAT")
+        );
+        assert!(
+            hosts[4].health_score < 65.0 && hosts[4].health_status == "KRITIS",
+            "PC-OFF-BAD-SSD got {} {}",
+            hosts[4].health_score,
+            hosts[4].health_status
+        );
+        assert!(
+            hosts[5].health_score < 65.0 && hosts[5].health_status == "KRITIS",
+            "PC-OFF-BADBAT-UNPLUG got {} {}",
+            hosts[5].health_score,
+            hosts[5].health_status
+        );
+        assert_eq!(
+            (hosts[6].health_score, hosts[6].health_status.as_str()),
+            (72.0, "WASPADA")
+        );
+        assert_eq!(
+            (hosts[7].health_score, hosts[7].health_status.as_str()),
+            (100.0, "OFFLINE")
+        );
+        assert_eq!(
+            (hosts[8].health_score, hosts[8].health_status.as_str()),
+            (0.0, "KRITIS")
+        );
     }
 }
